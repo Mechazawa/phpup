@@ -329,6 +329,9 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
             if !already_active {
                 shell::write_env_file_if_requested_with_mode(paths, Some(&m.name), true)?;
             }
+        } else if std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1") {
+            let fallback = paths.default_version()?;
+            shell::write_env_file_if_requested_with_mode(paths, fallback.as_deref(), false)?;
         }
         return Ok(());
     }

@@ -707,3 +707,81 @@ fn cli_self_update_help_and_version() {
     assert!(ver_out.status.success());
     assert!(String::from_utf8_lossy(&ver_out.stdout).contains("1.1.0"));
 }
+
+#[test]
+fn cli_auto_quiet_fish_handles_subdirs_and_unmatched_revert() {
+    let root = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core"]);
+    create_mock_php(root.path(), "8.3.12", "8.3.12", &["Core"]);
+    fs::write(root.path().join("default"), "8.4.5\n").unwrap();
+
+    // Project A requires 8.3.*; invoke from a nested subdirectory.
+    let proj_a = TempDir::new().unwrap();
+    fs::write(
+        proj_a.path().join("composer.json"),
+        r#"{ "require": { "php": "8.3.*" } }"#,
+    )
+    .unwrap();
+    let nested = proj_a.path().join("src/Controller");
+    fs::create_dir_all(&nested).unwrap();
+
+    let env_file = root.path().join("env.fish");
+    let out_sub = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_SHELL", "fish")
+        .env("PHPUP_ENV_FILE", &env_file)
+        .args(["auto", "--quiet", "--dir"])
+        .arg(&nested)
+        .output()
+        .unwrap();
+    assert!(
+        out_sub.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_sub.stderr)
+    );
+    let env_sub = fs::read_to_string(&env_file).unwrap();
+    assert!(env_sub.contains("set -gx PATH"), "got: {env_sub}");
+    assert!(env_sub.contains("versions/8.3.12/bin"), "got: {env_sub}");
+    assert!(
+        env_sub.contains("set -gx PHPUP_ACTIVE '8.3.12'"),
+        "got: {env_sub}"
+    );
+    assert!(
+        env_sub.contains("set -gx PHPUP_AUTO_ACTIVE 1"),
+        "got: {env_sub}"
+    );
+
+    // Project B requires 8.2.* (not installed); with PHPUP_AUTO_ACTIVE=1 it must revert to default.
+    let proj_b = TempDir::new().unwrap();
+    fs::write(
+        proj_b.path().join("composer.json"),
+        r#"{ "require": { "php": "8.2.*" } }"#,
+    )
+    .unwrap();
+    fs::write(&env_file, "").unwrap();
+    let out_unmatched = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_SHELL", "fish")
+        .env("PHPUP_ENV_FILE", &env_file)
+        .env("PHPUP_ACTIVE", "8.3.12")
+        .env("PHPUP_AUTO_ACTIVE", "1")
+        .args(["auto", "--quiet", "--dir"])
+        .arg(proj_b.path())
+        .output()
+        .unwrap();
+    assert!(
+        out_unmatched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_unmatched.stderr)
+    );
+    let env_rev = fs::read_to_string(&env_file).unwrap();
+    assert!(env_rev.contains("versions/8.4.5/bin"), "got: {env_rev}");
+    assert!(
+        env_rev.contains("set -gx PHPUP_ACTIVE '8.4.5'"),
+        "got: {env_rev}"
+    );
+    assert!(
+        env_rev.contains("set -e PHPUP_AUTO_ACTIVE"),
+        "got: {env_rev}"
+    );
+}
