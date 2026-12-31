@@ -1,0 +1,576 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use anyhow::{anyhow, Result};
+use console::style;
+
+use crate::builder::{self, InstallOptions};
+use crate::composer;
+use crate::config::{GlobalConfig, ProjectConfig};
+use crate::ext::{self, ExtInstallOptions};
+use crate::paths::{InstalledVersion, PhpUpPaths};
+use crate::releases;
+use crate::semver::{Constraint, ConstraintSet, PhpVersion};
+use crate::shell;
+use crate::variants::{self, ComposerExtKind};
+
+#[derive(Debug, Clone, Default)]
+pub struct AutoOptions {
+    pub dir: Option<PathBuf>,
+    pub install: bool,
+    pub latest: bool,
+    pub check: bool,
+    pub no_dev: bool,
+    pub profile: Option<String>,
+    pub print_only: bool,
+    pub quiet: bool,
+    pub verbose: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectDetection {
+    pub project_dir: PathBuf,
+    pub detected_files: Vec<String>,
+    pub constraints: ConstraintSet,
+    pub platform_override: Option<(String, PhpVersion)>,
+    pub required_variants: BTreeSet<String>,
+    pub required_external_exts: BTreeSet<String>,
+    pub profile_hint: Option<String>,
+    pub project_config: Option<ProjectConfig>,
+}
+
+/// Walk upward from `start_dir` stopping at `/` or filesystem boundary.
+pub fn detect_project(start_dir: &Path, include_dev: bool) -> Result<Option<ProjectDetection>> {
+    let start_dev = fs::metadata(start_dir).ok().map(|m| m.dev());
+    let mut current = start_dir.to_path_buf();
+
+    loop {
+        if let Some(dev0) = start_dev {
+            if let Ok(meta) = fs::metadata(&current) {
+                if meta.dev() != dev0 {
+                    break;
+                }
+            }
+        }
+
+        if let Some(detected) = inspect_directory(&current, include_dev)? {
+            return Ok(Some(detected));
+        }
+
+        if !current.pop() {
+            break;
+        }
+    }
+
+    Ok(None)
+}
+
+fn inspect_directory(dir: &Path, include_dev: bool) -> Result<Option<ProjectDetection>> {
+    let phpup_toml = dir.join(".phpup.toml");
+    let php_version = dir.join(".php-version");
+    let phpbrewrc = dir.join(".phpbrewrc");
+    let tool_versions = dir.join(".tool-versions");
+    let composer_lock = dir.join("composer.lock");
+    let composer_json = dir.join("composer.json");
+
+    let mut detected_files = Vec::new();
+    let mut constraints = ConstraintSet::new();
+    let mut platform_override = None;
+    let mut all_exts = BTreeSet::new();
+    let mut profile_hint = None;
+    let mut project_config = None;
+
+    // 1. `.phpup.toml` (highest precedence)
+    if phpup_toml.is_file() {
+        detected_files.push(".phpup.toml".to_owned());
+        let cfg = ProjectConfig::load(&phpup_toml)?;
+        if let Some(ref php_spec) = cfg.php {
+            let c = Constraint::parse(php_spec)?;
+            constraints.push(".phpup.toml", c);
+        }
+        profile_hint = cfg.profile.clone();
+        for ext_name in &cfg.extensions {
+            all_exts.insert(ext_name.clone());
+        }
+        project_config = Some(cfg);
+    }
+
+    // 2. `.php-version` / `.phpbrewrc` / `.tool-versions`
+    if constraints.is_empty() && php_version.is_file() {
+        if let Ok(raw) = fs::read_to_string(&php_version) {
+            let line = raw
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'));
+            if let Some(ver) = line {
+                if let Ok(c) = Constraint::parse(ver) {
+                    detected_files.push(".php-version".to_owned());
+                    constraints.push(".php-version", c);
+                }
+            }
+        }
+    }
+
+    if constraints.is_empty() && phpbrewrc.is_file() {
+        if let Some(ver) = parse_phpbrewrc(&phpbrewrc) {
+            if let Ok(c) = Constraint::parse(&ver) {
+                detected_files.push(".phpbrewrc".to_owned());
+                constraints.push(".phpbrewrc", c);
+            }
+        }
+    }
+
+    if constraints.is_empty() && tool_versions.is_file() {
+        if let Some(ver) = parse_tool_versions_php(&tool_versions) {
+            if let Ok(c) = Constraint::parse(&ver) {
+                detected_files.push(".tool-versions".to_owned());
+                constraints.push(".tool-versions", c);
+            }
+        }
+    }
+
+    // 3. `composer.lock` (+ sibling `composer.json` for extensions / platform config)
+    let mut composer_reqs = composer::ComposerRequirements::default();
+    if composer_lock.is_file() {
+        detected_files.push("composer.lock".to_owned());
+        composer_reqs.merge(composer::parse_composer_lock(&composer_lock, include_dev)?);
+    }
+    if composer_json.is_file() {
+        detected_files.push("composer.json".to_owned());
+        composer_reqs.merge(composer::parse_composer_json(&composer_json, include_dev)?);
+    }
+
+    if !composer_reqs.extensions.is_empty() {
+        all_exts.extend(composer_reqs.extensions);
+    }
+    if let Some((src, ver_str)) = composer_reqs.platform_override {
+        if let Ok(pv) = PhpVersion::from_str(&ver_str) {
+            platform_override = Some((src, pv));
+        }
+    }
+    if constraints.is_empty() {
+        for (src, raw_c) in composer_reqs.php_constraints {
+            if let Ok(c) = Constraint::parse(&raw_c) {
+                constraints.push(src, c);
+            }
+        }
+    }
+
+    if detected_files.is_empty() {
+        return Ok(None);
+    }
+
+    let mut required_variants = BTreeSet::new();
+    let mut required_external_exts = BTreeSet::new();
+    let ref_ver = platform_override.as_ref().map(|(_, v)| v);
+
+    for ext_name in all_exts {
+        // Explicit `vendor/pkg` or `github:` specs are always external extensions.
+        if ext_name.contains('/') || ext_name.starts_with("github:") || ext_name.contains('@') {
+            required_external_exts.insert(ext_name);
+            continue;
+        }
+        match variants::classify_composer_ext(&ext_name, ref_ver) {
+            ComposerExtKind::AlwaysBuiltin => {}
+            ComposerExtKind::BuiltinVariant(v) => {
+                required_variants.insert(v.to_owned());
+            }
+            ComposerExtKind::ExternalExtension(e) => {
+                required_external_exts.insert(e);
+            }
+        }
+    }
+
+    Ok(Some(ProjectDetection {
+        project_dir: dir.to_path_buf(),
+        detected_files,
+        constraints,
+        platform_override,
+        required_variants,
+        required_external_exts,
+        profile_hint,
+        project_config,
+    }))
+}
+
+fn parse_phpbrewrc(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("phpbrew use ")
+            .or_else(|| trimmed.strip_prefix("phpbrew switch "))
+        {
+            let ver = rest.trim().trim_start_matches("php-");
+            if !ver.is_empty() {
+                return Some(ver.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_tool_versions_php(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if parts.next() == Some("php") {
+            let ver = parts.next()?.trim_start_matches("php-");
+            if !ver.is_empty() {
+                return Some(ver.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub fn pick_best_installed<'a>(
+    installed: &'a [InstalledVersion],
+    constraints: &ConstraintSet,
+) -> Option<&'a InstalledVersion> {
+    installed.iter().find(|entry| {
+        let Some(ref v) = entry.version else {
+            return false;
+        };
+        constraints.matches(v)
+    })
+}
+
+pub fn find_missing_extensions(
+    paths: &PhpUpPaths,
+    version_name: &str,
+    detection: &ProjectDetection,
+) -> (Vec<String>, Vec<String>) {
+    let loaded = ext::list_loaded_modules(paths, version_name).unwrap_or_default();
+    let mut missing_variants = Vec::new();
+    let mut missing_external = Vec::new();
+
+    for v in &detection.required_variants {
+        let present = match v.as_str() {
+            "mysql" => loaded.contains("mysqli") || loaded.contains("pdo_mysql"),
+            "pgsql" => loaded.contains("pgsql") || loaded.contains("pdo_pgsql"),
+            "sqlite" => loaded.contains("sqlite3") || loaded.contains("pdo_sqlite"),
+            other => loaded.contains(&other.to_ascii_lowercase()),
+        };
+        if !present {
+            missing_variants.push(v.clone());
+        }
+    }
+
+    for e in &detection.required_external_exts {
+        let key = e
+            .split('@')
+            .next()
+            .unwrap_or(e)
+            .split('/')
+            .next_back()
+            .unwrap_or(e)
+            .trim_start_matches("php-")
+            .to_ascii_lowercase();
+        if !loaded.contains(&key) {
+            missing_external.push(e.clone());
+        }
+    }
+
+    (missing_variants, missing_external)
+}
+
+pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> Result<()> {
+    let start = match opts.dir {
+        Some(ref d) => d.clone(),
+        None => std::env::current_dir()?,
+    };
+
+    let detection = detect_project(&start, !opts.no_dev)?;
+    let Some(det) = detection else {
+        if !opts.quiet && !opts.print_only {
+            println!(
+                "No project PHP constraint found walking up from {}.",
+                start.display()
+            );
+        }
+        return Ok(());
+    };
+
+    let installed = paths.list_installed_versions()?;
+    let local_match = pick_best_installed(&installed, &det.constraints);
+
+    // If `--print` is requested and `--install` is false, stay fast and offline.
+    if opts.print_only && !opts.install {
+        if let Some(m) = local_match {
+            println!("{}", m.name);
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "No installed PHP version satisfies detected constraints"
+        ));
+    }
+
+    // Quiet mode (used by the shell `cd` hook) never makes network calls or installs anything.
+    if opts.quiet && !opts.install {
+        if let Some(m) = local_match {
+            shell::write_env_file_if_requested(paths, Some(&m.name))?;
+        }
+        return Ok(());
+    }
+
+    if opts.check {
+        print_detection_report(paths, &det, local_match);
+        return Ok(());
+    }
+
+    // Option B (signed off):
+    // - Use the newest compatible local version unless `--latest` forces upgrading to newest upstream.
+    // - Only compile a new PHP version when no compatible local version exists (or `--latest` finds a newer one).
+    // - Install missing required extensions onto the chosen local version when `--install` is set.
+    let mut chosen_name = local_match.map(|m| m.name.clone());
+
+    if opts.install && (chosen_name.is_none() || opts.latest) {
+        let cache = releases::load_or_fetch_releases(paths, cfg, false)?;
+        let upstream = cache
+            .sorted_releases()
+            .into_iter()
+            .find(|r| !r.version.is_prerelease() && det.constraints.matches(&r.version));
+
+        let should_install_upstream = match (&local_match, upstream) {
+            (None, Some(_)) => true,
+            (Some(local), Some(up)) if opts.latest => {
+                local.version.as_ref().is_none_or(|lv| up.version > *lv)
+            }
+            _ => false,
+        };
+
+        if should_install_upstream {
+            let target_rel = upstream.unwrap();
+            let profile_name = opts.profile.clone().or_else(|| det.profile_hint.clone());
+            let mut with_variants: Vec<String> = det.required_variants.iter().cloned().collect();
+            let mut without_variants: Vec<String> = Vec::new();
+            if let Some(ref pcfg) = det.project_config {
+                with_variants.extend(pcfg.variants.iter().cloned());
+                without_variants.extend(pcfg.disabled_variants.iter().cloned());
+            }
+
+            let install_opts = InstallOptions {
+                spec: Some(target_rel.version.to_string()),
+                profile: profile_name,
+                from: None,
+                name: None,
+                with: with_variants,
+                without: without_variants,
+                exts: det.required_external_exts.iter().cloned().collect(),
+                sapis: det.project_config.as_ref().and_then(|c| c.sapis.clone()),
+                production: false,
+                jobs: None,
+                keep_source: false,
+                dry_run: false,
+                force: false,
+                verbose: opts.verbose,
+                refresh: false,
+                extra_configure_args: Vec::new(),
+            };
+
+            let manifest = builder::install_php(paths, cfg, &install_opts)?;
+            chosen_name = Some(manifest.name);
+        } else if chosen_name.is_none() {
+            return Err(anyhow!(
+                "No PHP release (>= 7.4) matches project constraints from {}",
+                det.detected_files.join(", ")
+            ));
+        }
+    }
+
+    let Some(name) = chosen_name else {
+        print_detection_report(paths, &det, None);
+        return Err(anyhow!(
+            "No installed PHP version matches project constraints. Run `phpup auto --install` to install one."
+        ));
+    };
+
+    let (missing_variants, missing_external) = find_missing_extensions(paths, &name, &det);
+
+    if opts.install && (!missing_variants.is_empty() || !missing_external.is_empty()) {
+        for ext_name in missing_variants.iter().chain(missing_external.iter()) {
+            eprintln!(
+                "{} Installing missing required extension '{}' on PHP {}...",
+                style("==>").cyan().bold(),
+                ext_name,
+                name
+            );
+            ext::install_extension(
+                paths,
+                cfg,
+                &name,
+                ext_name,
+                &ExtInstallOptions {
+                    verbose: opts.verbose,
+                    ..Default::default()
+                },
+            )?;
+        }
+    }
+
+    if opts.print_only {
+        println!("{name}");
+        return Ok(());
+    }
+
+    let env_written = shell::write_env_file_if_requested(paths, Some(&name))?;
+    if !opts.quiet {
+        println!(
+            "{} Using PHP {} (from {})",
+            style("✓").green().bold(),
+            style(&name).cyan(),
+            det.detected_files.join(", ")
+        );
+        if !opts.install && (!missing_variants.is_empty() || !missing_external.is_empty()) {
+            let mut all_missing = missing_variants;
+            all_missing.extend(missing_external);
+            eprintln!(
+                "{} Missing required extensions on {name}: {} (run `phpup auto --install`)",
+                style("warning:").yellow().bold(),
+                all_missing.join(", ")
+            );
+        }
+        if !env_written {
+            eprintln!(
+                "  (Run `eval \"$(phpup init <shell>)\"` so `phpup auto` updates your current shell PATH)"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn print_detection_report(
+    paths: &PhpUpPaths,
+    det: &ProjectDetection,
+    local_match: Option<&InstalledVersion>,
+) {
+    println!("{} {}", style("Project:").bold(), det.project_dir.display());
+    println!("  Detected:   {}", det.detected_files.join(", "));
+    if let Some((ref src, ref ver)) = det.platform_override {
+        println!("  Platform:   {ver} ({src})");
+    }
+    if det.constraints.is_empty() {
+        println!("  PHP req:    (none)");
+    } else {
+        println!("  PHP req:");
+        for (src, c) in det.constraints.entries() {
+            println!("    - {c}  ({src})");
+        }
+    }
+    if !det.required_variants.is_empty() {
+        println!(
+            "  Variants:   {}",
+            det.required_variants
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !det.required_external_exts.is_empty() {
+        println!(
+            "  Extensions: {}",
+            det.required_external_exts
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    match local_match {
+        Some(m) => {
+            println!(
+                "  Selected:   {} (installed)",
+                style(&m.name).green().bold()
+            );
+            let (mv, me) = find_missing_extensions(paths, &m.name, det);
+            if !mv.is_empty() || !me.is_empty() {
+                let mut all = mv;
+                all.extend(me);
+                println!("  Missing:    {}", style(all.join(", ")).yellow());
+            } else {
+                println!("  Missing:    none");
+            }
+        }
+        None => {
+            println!(
+                "  Selected:   {}",
+                style("none installed (run `phpup auto --install`)").yellow()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn walks_up_to_find_composer_lock_and_precedence() {
+        let tmp = TempDir::new().unwrap();
+        let nested = tmp.path().join("packages/app/src");
+        fs::create_dir_all(&nested).unwrap();
+
+        fs::write(
+            tmp.path().join("composer.json"),
+            r#"{"require": {"php": "^8.1", "ext-intl": "*", "ext-redis": "*"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("composer.lock"),
+            r#"{"platform": {"php": ">=8.2"}, "packages": [{"name": "a/b", "require": {"php": "<8.5"}}]}"#,
+        )
+        .unwrap();
+
+        let det = detect_project(&nested, true).unwrap().unwrap();
+        assert_eq!(det.project_dir, tmp.path());
+        assert!(det.detected_files.contains(&"composer.lock".to_owned()));
+        assert!(det.constraints.matches(&PhpVersion::new(8, 3, 12)));
+        assert!(!det.constraints.matches(&PhpVersion::new(8, 1, 20)));
+        assert!(!det.constraints.matches(&PhpVersion::new(8, 5, 0)));
+        assert!(det.required_variants.contains("intl"));
+        assert!(det.required_external_exts.contains("redis"));
+    }
+
+    #[test]
+    fn phpup_toml_takes_precedence_over_composer() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("composer.json"),
+            r#"{"require": {"php": "^8.1"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(".phpup.toml"),
+            "php = \"8.3.*\"\nextensions = [\"xdebug\"]\n",
+        )
+        .unwrap();
+
+        let det = detect_project(tmp.path(), true).unwrap().unwrap();
+        assert!(det.constraints.matches(&PhpVersion::new(8, 3, 5)));
+        assert!(!det.constraints.matches(&PhpVersion::new(8, 4, 0)));
+        assert!(det.required_external_exts.contains("xdebug"));
+    }
+
+    #[test]
+    fn parses_phpbrewrc_and_tool_versions() {
+        let tmp = TempDir::new().unwrap();
+        let rc = tmp.path().join(".phpbrewrc");
+        fs::write(&rc, "phpbrew use php-8.2.15\n").unwrap();
+        assert_eq!(parse_phpbrewrc(&rc).as_deref(), Some("8.2.15"));
+
+        let tv = tmp.path().join(".tool-versions");
+        fs::write(&tv, "nodejs 22.0.0\nphp 8.3.12\n").unwrap();
+        assert_eq!(parse_tool_versions_php(&tv).as_deref(), Some("8.3.12"));
+    }
+}

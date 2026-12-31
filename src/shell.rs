@@ -1,0 +1,360 @@
+use std::env;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use clap::ValueEnum;
+
+use crate::paths::PhpUpPaths;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ShellKind {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl ShellKind {
+    pub fn from_env() -> Self {
+        if let Ok(sh) = env::var("SHELL") {
+            if sh.ends_with("/fish") || sh == "fish" {
+                return Self::Fish;
+            }
+            if sh.ends_with("/zsh") || sh == "zsh" {
+                return Self::Zsh;
+            }
+        }
+        Self::Bash
+    }
+}
+
+pub fn set_default_version(paths: &PhpUpPaths, name: &str) -> Result<()> {
+    paths.ensure_base_dirs()?;
+    let default_file = paths.default_file();
+    let current_link = paths.current_symlink();
+
+    if name == "system" {
+        let _ = fs::remove_file(&default_file);
+        let _ = fs::remove_file(&current_link);
+        return Ok(());
+    }
+
+    let target = paths.version_dir(name);
+    fs::write(&default_file, format!("{name}\n"))
+        .with_context(|| format!("Failed to write {}", default_file.display()))?;
+
+    // Atomic symlink replacement so concurrent shells/IDEs never observe a dangling `current`.
+    let tmp_link = paths.root().join(".current.tmp");
+    let _ = fs::remove_file(&tmp_link);
+    symlink(&target, &tmp_link).with_context(|| {
+        format!(
+            "Failed to create symlink {} -> {}",
+            tmp_link.display(),
+            target.display()
+        )
+    })?;
+    fs::rename(&tmp_link, &current_link)
+        .with_context(|| format!("Failed to replace symlink {}", current_link.display()))?;
+
+    Ok(())
+}
+
+/// If invoked through the `phpup` shell wrapper (`PHPUP_ENV_FILE` is set), writes clean shell
+/// statements to update `PATH` and `PHPUP_ACTIVE` without polluting stdout.
+pub fn write_env_file_if_requested(paths: &PhpUpPaths, version_name: Option<&str>) -> Result<bool> {
+    let Ok(env_file) = env::var("PHPUP_ENV_FILE") else {
+        return Ok(false);
+    };
+    if env_file.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let shell = match env::var("PHPUP_SHELL").ok().as_deref() {
+        Some("fish") => ShellKind::Fish,
+        Some("zsh") => ShellKind::Zsh,
+        Some("bash") => ShellKind::Bash,
+        _ => ShellKind::from_env(),
+    };
+
+    let script = render_env_update(paths, shell, version_name);
+    fs::write(&env_file, script)
+        .with_context(|| format!("Failed to write shell env file {env_file}"))?;
+    Ok(true)
+}
+
+pub fn render_env_update(
+    paths: &PhpUpPaths,
+    shell: ShellKind,
+    version_name: Option<&str>,
+) -> String {
+    let existing = env::var_os("PATH").unwrap_or_default();
+    let new_path = rewrite_path(paths.root(), &existing, version_name);
+    let path_str = new_path.to_string_lossy();
+
+    match shell {
+        ShellKind::Bash | ShellKind::Zsh => {
+            let escaped_path = shell_escape_single(&path_str);
+            match version_name {
+                Some(name) if name != "system" => {
+                    let escaped_name = shell_escape_single(name);
+                    format!(
+                        "export PATH='{escaped_path}'\nexport PHPUP_ACTIVE='{escaped_name}'\nhash -r 2>/dev/null || true\n"
+                    )
+                }
+                _ => format!(
+                    "export PATH='{escaped_path}'\nunset PHPUP_ACTIVE\nhash -r 2>/dev/null || true\n"
+                ),
+            }
+        }
+        ShellKind::Fish => {
+            let escaped_parts: Vec<String> = env::split_paths(&new_path)
+                .map(|p| format!("'{}'", shell_escape_single(&p.to_string_lossy())))
+                .collect();
+            let joined = escaped_parts.join(" ");
+            match version_name {
+                Some(name) if name != "system" => {
+                    let escaped_name = shell_escape_single(name);
+                    format!("set -gx PATH {joined}\nset -gx PHPUP_ACTIVE '{escaped_name}'\n")
+                }
+                _ => format!("set -gx PATH {joined}\nset -e PHPUP_ACTIVE\n"),
+            }
+        }
+    }
+}
+
+/// Remove any existing `$PHPUP_ROOT/current/*` or `$PHPUP_ROOT/versions/*` entries from PATH,
+/// and prepend the selected version's `bin` and `sbin` (when not `system`/`None`).
+pub fn rewrite_path(
+    root: &Path,
+    existing_path: &std::ffi::OsStr,
+    version_name: Option<&str>,
+) -> std::ffi::OsString {
+    let versions_prefix = root.join("versions");
+    let current_prefix = root.join("current");
+
+    let mut entries: Vec<PathBuf> = Vec::new();
+    if let Some(name) = version_name {
+        if name != "system" {
+            entries.push(versions_prefix.join(name).join("bin"));
+            entries.push(versions_prefix.join(name).join("sbin"));
+        }
+    }
+
+    for p in env::split_paths(existing_path) {
+        if p.starts_with(&versions_prefix) || p.starts_with(&current_prefix) {
+            continue;
+        }
+        if !entries.contains(&p) {
+            entries.push(p);
+        }
+    }
+
+    env::join_paths(entries).unwrap_or_else(|_| existing_path.to_os_string())
+}
+
+pub fn render_init_script(
+    paths: &PhpUpPaths,
+    shell: ShellKind,
+    auto_hook: bool,
+    prompt: bool,
+) -> String {
+    let root = paths.root().to_string_lossy();
+    let esc_root = shell_escape_single(&root);
+
+    match shell {
+        ShellKind::Bash => {
+            let mut s = format!(
+                r#"export PHPUP_ROOT='{esc_root}'
+export PATH="$PHPUP_ROOT/current/bin:$PHPUP_ROOT/current/sbin:$PATH"
+
+phpup() {{
+  case "${{1:-}}" in
+    use|auto|off|default|switch)
+      local env_file
+      env_file="$(mktemp "${{TMPDIR:-/tmp}}/phpup-env.XXXXXX")" || return 1
+      PHPUP_ENV_FILE="$env_file" PHPUP_SHELL=bash command phpup "$@"
+      local status=$?
+      if [ "$status" -eq 0 ] && [ -s "$env_file" ]; then
+        # shellcheck disable=SC1090
+        source "$env_file"
+      fi
+      rm -f "$env_file"
+      return "$status"
+      ;;
+    *)
+      command phpup "$@"
+      ;;
+  esac
+}}
+"#
+            );
+            if auto_hook {
+                s.push_str(
+                    r#"
+__phpup_last_dir=""
+__phpup_auto_hook() {
+  if [ "$PWD" != "$__phpup_last_dir" ]; then
+    __phpup_last_dir="$PWD"
+    phpup auto --quiet >/dev/null 2>&1 || true
+  fi
+}
+case ";${PROMPT_COMMAND:-};" in
+  *";__phpup_auto_hook;"*) ;;
+  *) PROMPT_COMMAND="__phpup_auto_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+esac
+__phpup_auto_hook
+"#,
+                );
+            }
+            if prompt {
+                s.push_str(
+                    r#"
+__phpup_prompt() {
+  if [ -n "${PHPUP_ACTIVE:-}" ]; then
+    printf '[php:%s]' "$PHPUP_ACTIVE"
+  fi
+}
+"#,
+                );
+            }
+            s
+        }
+        ShellKind::Zsh => {
+            let mut s = format!(
+                r#"export PHPUP_ROOT='{esc_root}'
+export PATH="$PHPUP_ROOT/current/bin:$PHPUP_ROOT/current/sbin:$PATH"
+
+phpup() {{
+  case "${{1:-}}" in
+    use|auto|off|default|switch)
+      local env_file
+      env_file="$(mktemp "${{TMPDIR:-/tmp}}/phpup-env.XXXXXX")" || return 1
+      PHPUP_ENV_FILE="$env_file" PHPUP_SHELL=zsh command phpup "$@"
+      local status=$?
+      if [ "$status" -eq 0 ] && [ -s "$env_file" ]; then
+        source "$env_file"
+      fi
+      rm -f "$env_file"
+      return "$status"
+      ;;
+    *)
+      command phpup "$@"
+      ;;
+  esac
+}}
+"#
+            );
+            if auto_hook {
+                s.push_str(
+                    r#"
+autoload -U add-zsh-hook
+__phpup_auto_hook() {
+  phpup auto --quiet >/dev/null 2>&1 || true
+}
+add-zsh-hook chpwd __phpup_auto_hook
+__phpup_auto_hook
+"#,
+                );
+            }
+            if prompt {
+                s.push_str(
+                    r#"
+__phpup_prompt() {
+  if [ -n "${PHPUP_ACTIVE:-}" ]; then
+    printf '[php:%s]' "$PHPUP_ACTIVE"
+  fi
+}
+"#,
+                );
+            }
+            s
+        }
+        ShellKind::Fish => {
+            let mut s = format!(
+                r#"set -gx PHPUP_ROOT '{esc_root}'
+fish_add_path -p "$PHPUP_ROOT/current/bin" "$PHPUP_ROOT/current/sbin"
+
+function phpup --description 'phpup wrapper with shell PATH switching'
+    switch "$argv[1]"
+        case use auto off default switch
+            set -l env_file (mktemp "$TMPDIR/phpup-env.XXXXXX")
+            or return 1
+            PHPUP_ENV_FILE="$env_file" PHPUP_SHELL=fish command phpup $argv
+            set -l cmd_status $status
+            if test $cmd_status -eq 0 -a -s "$env_file"
+                source "$env_file"
+            end
+            rm -f "$env_file"
+            return $cmd_status
+        case '*'
+            command phpup $argv
+    end
+end
+"#
+            );
+            if auto_hook {
+                s.push_str(
+                    r#"
+function __phpup_auto_hook --on-variable PWD --description 'Auto-switch PHP on directory change'
+    status --is-command-substitution; and return
+    phpup auto --quiet >/dev/null 2>&1; or true
+end
+__phpup_auto_hook
+"#,
+                );
+            }
+            if prompt {
+                s.push_str(
+                    r#"
+function __phpup_prompt
+    if set -q PHPUP_ACTIVE
+        printf '[php:%s]' "$PHPUP_ACTIVE"
+    end
+end
+"#,
+                );
+            }
+            s
+        }
+    }
+}
+
+fn shell_escape_single(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn rewrites_path_cleanly_without_duplicates() {
+        let root = Path::new("/home/u/.phpup");
+        let existing = OsStr::new(
+            "/home/u/.phpup/versions/8.2.0/bin:/home/u/.phpup/versions/8.2.0/sbin:/home/u/.phpup/current/bin:/usr/local/bin:/usr/bin",
+        );
+
+        let switched = rewrite_path(root, existing, Some("8.4.5"));
+        let s = switched.to_string_lossy();
+        assert_eq!(
+            s,
+            "/home/u/.phpup/versions/8.4.5/bin:/home/u/.phpup/versions/8.4.5/sbin:/usr/local/bin:/usr/bin"
+        );
+
+        let off = rewrite_path(root, &switched, None);
+        assert_eq!(off.to_string_lossy(), "/usr/local/bin:/usr/bin");
+    }
+
+    #[test]
+    fn init_scripts_use_env_file_handoff() {
+        let paths = PhpUpPaths::from_root("/home/u/.phpup");
+        for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
+            let script = render_init_script(&paths, shell, true, true);
+            assert!(script.contains("PHPUP_ENV_FILE"));
+            assert!(script.contains("__phpup_auto_hook"));
+            assert!(script.contains("__phpup_prompt"));
+        }
+    }
+}

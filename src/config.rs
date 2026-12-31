@@ -1,0 +1,420 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::paths::PhpUpPaths;
+
+pub const DEFAULT_VARIANTS: &[&str] = &[
+    "bcmath",
+    "bz2",
+    "calendar",
+    "ctype",
+    "curl",
+    "dom",
+    "exif",
+    "fileinfo",
+    "filter",
+    "gd",
+    "iconv",
+    "intl",
+    "mbstring",
+    "mysql",
+    "opcache",
+    "openssl",
+    "pcntl",
+    "pdo",
+    "pgsql",
+    "phar",
+    "posix",
+    "readline",
+    "session",
+    "simplexml",
+    "sockets",
+    "sodium",
+    "sqlite",
+    "tokenizer",
+    "xml",
+    "xmlreader",
+    "xmlwriter",
+    "zip",
+    "zlib",
+];
+
+pub const MINIMAL_VARIANTS: &[&str] = &[
+    "curl",
+    "dom",
+    "fileinfo",
+    "filter",
+    "mbstring",
+    "opcache",
+    "openssl",
+    "phar",
+    "posix",
+    "readline",
+    "session",
+    "tokenizer",
+    "xml",
+    "zlib",
+];
+
+fn default_profile_name() -> String {
+    "default".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_cache_ttl() -> u64 {
+    24
+}
+
+fn default_sapis() -> Vec<String> {
+    vec!["cli".to_owned(), "fpm".to_owned()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalConfig {
+    #[serde(default = "default_profile_name")]
+    pub default_profile: String,
+    #[serde(default = "default_true")]
+    pub auto_clean: bool,
+    #[serde(default)]
+    pub keep_distfiles: bool,
+    #[serde(default = "default_cache_ttl")]
+    pub release_cache_ttl_hours: u64,
+    #[serde(default)]
+    pub jobs: Option<usize>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, BuildProfile>,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "default".to_owned(),
+            BuildProfile {
+                sapis: default_sapis(),
+                variants: DEFAULT_VARIANTS.iter().map(|s| (*s).to_owned()).collect(),
+                disabled_variants: Vec::new(),
+                extensions: Vec::new(),
+                configure_args: Vec::new(),
+                env: BTreeMap::new(),
+                ini: BTreeMap::new(),
+                production_ini: false,
+            },
+        );
+        profiles.insert(
+            "minimal".to_owned(),
+            BuildProfile {
+                sapis: vec!["cli".to_owned()],
+                variants: MINIMAL_VARIANTS.iter().map(|s| (*s).to_owned()).collect(),
+                disabled_variants: Vec::new(),
+                extensions: Vec::new(),
+                configure_args: Vec::new(),
+                env: BTreeMap::new(),
+                ini: BTreeMap::new(),
+                production_ini: false,
+            },
+        );
+        Self {
+            default_profile: default_profile_name(),
+            auto_clean: true,
+            keep_distfiles: false,
+            release_cache_ttl_hours: default_cache_ttl(),
+            jobs: None,
+            profiles,
+        }
+    }
+}
+
+impl GlobalConfig {
+    pub fn load(paths: &PhpUpPaths) -> Result<Self> {
+        let file = paths.config_file();
+        if !file.is_file() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&file)
+            .with_context(|| format!("Failed to read config {}", file.display()))?;
+        let mut cfg: Self = toml::from_str(&raw)
+            .with_context(|| format!("Failed to parse config {}", file.display()))?;
+        // Ensure built-in profiles exist if the user didn't define any.
+        let defaults = Self::default();
+        for (k, v) in defaults.profiles {
+            cfg.profiles.entry(k).or_insert(v);
+        }
+        Ok(cfg)
+    }
+
+    pub fn save(&self, paths: &PhpUpPaths) -> Result<()> {
+        paths.ensure_base_dirs()?;
+        let file = paths.config_file();
+        let text = toml::to_string_pretty(self).context("Failed to serialize config")?;
+        fs::write(&file, text)
+            .with_context(|| format!("Failed to write config {}", file.display()))?;
+        Ok(())
+    }
+
+    pub fn get_profile(&self, name: &str) -> Option<&BuildProfile> {
+        self.profiles.get(name)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildProfile {
+    #[serde(default = "default_sapis")]
+    pub sapis: Vec<String>,
+    #[serde(default)]
+    pub variants: Vec<String>,
+    #[serde(default)]
+    pub disabled_variants: Vec<String>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub configure_args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ini: BTreeMap<String, String>,
+    #[serde(default)]
+    pub production_ini: bool,
+}
+
+impl Default for BuildProfile {
+    fn default() -> Self {
+        Self {
+            sapis: default_sapis(),
+            variants: Vec::new(),
+            disabled_variants: Vec::new(),
+            extensions: Vec::new(),
+            configure_args: Vec::new(),
+            env: BTreeMap::new(),
+            ini: BTreeMap::new(),
+            production_ini: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SourceInfo {
+    Release {
+        version: String,
+        url: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    Github {
+        repo: String,
+        reference: String,
+        url: String,
+    },
+    Url {
+        url: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledExtension {
+    pub name: String,
+    pub spec: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub source: String,
+    #[serde(default)]
+    pub zend: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub ini_file: Option<String>,
+    #[serde(default)]
+    pub configure_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallManifest {
+    pub name: String,
+    pub version: String,
+    pub source: SourceInfo,
+    pub installed_at: DateTime<Utc>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default = "default_sapis")]
+    pub sapis: Vec<String>,
+    #[serde(default)]
+    pub variants: Vec<String>,
+    #[serde(default)]
+    pub disabled_variants: Vec<String>,
+    #[serde(default)]
+    pub configure_args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub extensions: Vec<InstalledExtension>,
+    #[serde(default)]
+    pub ini: BTreeMap<String, String>,
+    #[serde(default)]
+    pub production_ini: bool,
+}
+
+impl InstallManifest {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read manifest {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("Failed to parse manifest {}", path.display()))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+        }
+        let text = toml::to_string_pretty(self).context("Failed to serialize manifest")?;
+        fs::write(path, text)
+            .with_context(|| format!("Failed to write manifest {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn to_profile(&self) -> BuildProfile {
+        BuildProfile {
+            sapis: self.sapis.clone(),
+            variants: self.variants.clone(),
+            disabled_variants: self.disabled_variants.clone(),
+            extensions: self.extensions.iter().map(|e| e.spec.clone()).collect(),
+            configure_args: self.configure_args.clone(),
+            env: self.env.clone(),
+            ini: self.ini.clone(),
+            production_ini: self.production_ini,
+        }
+    }
+
+    pub fn upsert_extension(&mut self, ext: InstalledExtension) {
+        if let Some(existing) = self
+            .extensions
+            .iter_mut()
+            .find(|e| e.name.eq_ignore_ascii_case(&ext.name))
+        {
+            *existing = ext;
+        } else {
+            self.extensions.push(ext);
+            self.extensions.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+    }
+
+    pub fn remove_extension(&mut self, name: &str) -> bool {
+        let before = self.extensions.len();
+        self.extensions
+            .retain(|e| !e.name.eq_ignore_ascii_case(name));
+        self.extensions.len() != before
+    }
+}
+
+/// Project-local configuration stored in `.phpup.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectConfig {
+    #[serde(default)]
+    pub php: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub sapis: Option<Vec<String>>,
+    #[serde(default)]
+    pub variants: Vec<String>,
+    #[serde(default)]
+    pub disabled_variants: Vec<String>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub ini: BTreeMap<String, String>,
+}
+
+impl ProjectConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("Failed to parse {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn config_round_trips_and_preserves_defaults() {
+        let tmp = TempDir::new().unwrap();
+        let paths = PhpUpPaths::from_root(tmp.path());
+        let mut cfg = GlobalConfig::load(&paths).unwrap();
+        assert_eq!(cfg.default_profile, "default");
+        assert!(cfg.profiles.contains_key("default"));
+        assert!(cfg.profiles.contains_key("minimal"));
+
+        cfg.keep_distfiles = true;
+        cfg.profiles.insert(
+            "api".to_owned(),
+            BuildProfile {
+                sapis: vec!["cli".to_owned()],
+                variants: vec!["openssl".to_owned(), "pdo".to_owned()],
+                ..Default::default()
+            },
+        );
+        cfg.save(&paths).unwrap();
+
+        let reloaded = GlobalConfig::load(&paths).unwrap();
+        assert!(reloaded.keep_distfiles);
+        assert!(reloaded.profiles.contains_key("api"));
+        assert!(reloaded.profiles.contains_key("default"));
+    }
+
+    #[test]
+    fn manifest_round_trips_and_converts_to_profile() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("manifest.toml");
+        let mut manifest = InstallManifest {
+            name: "8.4.5".to_owned(),
+            version: "8.4.5".to_owned(),
+            source: SourceInfo::Release {
+                version: "8.4.5".to_owned(),
+                url: "https://www.php.net/distributions/php-8.4.5.tar.xz".to_owned(),
+                sha256: Some("abc123".to_owned()),
+            },
+            installed_at: Utc::now(),
+            profile: Some("default".to_owned()),
+            sapis: vec!["cli".to_owned(), "fpm".to_owned()],
+            variants: vec!["intl".to_owned(), "openssl".to_owned()],
+            disabled_variants: vec!["pear".to_owned()],
+            configure_args: vec!["--enable-dtrace".to_owned()],
+            env: BTreeMap::new(),
+            extensions: Vec::new(),
+            ini: BTreeMap::from([("memory_limit".to_owned(), "512M".to_owned())]),
+            production_ini: false,
+        };
+        manifest.upsert_extension(InstalledExtension {
+            name: "redis".to_owned(),
+            spec: "redis@6.4.0".to_owned(),
+            version: Some("6.4.0".to_owned()),
+            source: "pecl".to_owned(),
+            zend: false,
+            enabled: true,
+            ini_file: Some("20-redis.ini".to_owned()),
+            configure_args: Vec::new(),
+        });
+        manifest.save(&path).unwrap();
+
+        let loaded = InstallManifest::load(&path).unwrap();
+        assert_eq!(loaded.name, "8.4.5");
+        assert_eq!(loaded.extensions.len(), 1);
+        let profile = loaded.to_profile();
+        assert_eq!(profile.extensions, vec!["redis@6.4.0"]);
+        assert_eq!(
+            profile.ini.get("memory_limit").map(String::as_str),
+            Some("512M")
+        );
+    }
+}

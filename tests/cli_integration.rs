@@ -1,0 +1,323 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+use tempfile::TempDir;
+
+fn phpup_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_phpup")
+}
+
+fn create_mock_php(root: &Path, name: &str, version: &str, modules: &[&str]) {
+    let ver_dir = root.join("versions").join(name);
+    let bin_dir = ver_dir.join("bin");
+    let conf_d = ver_dir.join("etc").join("conf.d");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&conf_d).unwrap();
+
+    let mod_lines = modules.join("\\n");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-m" ]; then
+  printf '[PHP Modules]\n{mod_lines}\n'
+elif [ "$1" = "--ini" ]; then
+  printf 'Configuration File (php.ini) Path: {etc}\nScan for additional .ini files in: {conf_d}\n'
+elif [ "$1" = "-v" ]; then
+  printf 'PHP {version} (cli)\n'
+elif [ "$1" = "-r" ]; then
+  printf '/mock/ext\n'
+fi
+"#,
+        etc = ver_dir.join("etc").display(),
+        conf_d = conf_d.display()
+    );
+
+    let php_path = bin_dir.join("php");
+    fs::write(&php_path, script).unwrap();
+    let mut perms = fs::metadata(&php_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&php_path, perms).unwrap();
+
+    let manifest = format!(
+        r#"name = "{name}"
+version = "{version}"
+installed_at = "2026-12-31T00:00:00Z"
+profile = "default"
+sapis = ["cli", "fpm"]
+variants = ["curl", "intl", "mbstring", "openssl", "pdo", "mysql"]
+disabled_variants = []
+configure_args = []
+production_ini = false
+
+[source]
+type = "release"
+version = "{version}"
+url = "https://www.php.net/distributions/php-{version}.tar.xz"
+
+[env]
+
+[ini]
+"#,
+    );
+    fs::write(ver_dir.join("manifest.toml"), manifest).unwrap();
+}
+
+#[test]
+fn cli_list_default_info_path_which_and_exec() {
+    let root = TempDir::new().unwrap();
+    create_mock_php(
+        root.path(),
+        "8.3.12",
+        "8.3.12",
+        &["Core", "intl", "mbstring"],
+    );
+    create_mock_php(
+        root.path(),
+        "8.4.5",
+        "8.4.5",
+        &["Core", "intl", "mbstring", "redis"],
+    );
+
+    // default 8.4 -> resolves prefix to 8.4.5 and creates `current` symlink
+    let out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["default", "8.4"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(root.path().join("current").is_symlink());
+
+    // list --json
+    let list_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(json.as_array().unwrap().len(), 2);
+    assert_eq!(json[0]["name"], "8.4.5");
+    assert_eq!(json[0]["default"], true);
+
+    // info
+    let info_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["info"])
+        .output()
+        .unwrap();
+    assert!(info_out.status.success());
+    let info_txt = String::from_utf8_lossy(&info_out.stdout);
+    assert!(info_txt.contains("8.4.5"));
+    assert!(info_txt.contains("cli, fpm"));
+
+    // path bin & which php
+    let path_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["path", "bin"])
+        .output()
+        .unwrap();
+    assert!(path_out.status.success());
+    assert!(String::from_utf8_lossy(&path_out.stdout).contains("8.4.5/bin"));
+
+    let which_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["which", "php"])
+        .output()
+        .unwrap();
+    assert!(which_out.status.success());
+    assert!(String::from_utf8_lossy(&which_out.stdout).contains("8.4.5/bin/php"));
+
+    // exec 8.3 -- php -v
+    let exec_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["exec", "8.3", "--", "php", "-v"])
+        .output()
+        .unwrap();
+    assert!(exec_out.status.success());
+    assert!(String::from_utf8_lossy(&exec_out.stdout).contains("PHP 8.3.12"));
+}
+
+#[test]
+fn cli_auto_detects_composer_lock_and_checks_extensions() {
+    let root = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    let nested = project.path().join("app/Http");
+    fs::create_dir_all(&nested).unwrap();
+
+    create_mock_php(root.path(), "8.2.20", "8.2.20", &["Core", "intl"]);
+    create_mock_php(root.path(), "8.3.12", "8.3.12", &["Core", "intl", "redis"]);
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core", "intl", "redis"]);
+
+    fs::write(
+        project.path().join("composer.lock"),
+        r#"{
+            "platform": { "php": "^8.2", "ext-intl": "*", "ext-redis": "*" },
+            "packages": [{ "name": "demo/pkg", "require": { "php": "<8.4" } }]
+        }"#,
+    )
+    .unwrap();
+
+    let print_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["auto", "--dir", nested.to_str().unwrap(), "--print"])
+        .output()
+        .unwrap();
+    assert!(
+        print_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&print_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&print_out.stdout).trim(), "8.3.12");
+
+    let check_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["auto", "--dir", nested.to_str().unwrap(), "--check"])
+        .output()
+        .unwrap();
+    assert!(check_out.status.success());
+    let check_txt = String::from_utf8_lossy(&check_out.stdout);
+    assert!(check_txt.contains("composer.lock"));
+    assert!(check_txt.contains("8.3.12"));
+    assert!(check_txt.contains("Missing:    none"));
+}
+
+#[test]
+fn cli_ini_set_config_export_profile_save_ext_toggle_and_uninstall() {
+    let root = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core", "mbstring"]);
+
+    // ini set persists to both conf.d/99-phpup-user.ini and manifest.toml
+    let ini_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_ACTIVE", "8.4.5")
+        .args(["ini", "set", "memory_limit", "512M"])
+        .output()
+        .unwrap();
+    assert!(
+        ini_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ini_out.stderr)
+    );
+    let user_ini = fs::read_to_string(
+        root.path()
+            .join("versions/8.4.5/etc/conf.d/99-phpup-user.ini"),
+    )
+    .unwrap();
+    assert!(user_ini.contains("memory_limit = 512M"));
+
+    // config export includes the saved ini override
+    let exp_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["config", "export", "8.4.5"])
+        .output()
+        .unwrap();
+    assert!(exp_out.status.success());
+    assert!(String::from_utf8_lossy(&exp_out.stdout).contains("memory_limit = \"512M\""));
+
+    // profile save & show
+    let prof_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["profile", "save", "myweb", "--from", "8.4.5"])
+        .output()
+        .unwrap();
+    assert!(prof_out.status.success());
+    let show_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["profile", "show", "myweb"])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    assert!(String::from_utf8_lossy(&show_out.stdout).contains("memory_limit = \"512M\""));
+
+    // ext disable / enable toggles ini file
+    let ext_ini = root.path().join("versions/8.4.5/etc/conf.d/20-redis.ini");
+    fs::write(&ext_ini, "extension=redis.so\n").unwrap();
+
+    let dis = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_ACTIVE", "8.4.5")
+        .args(["ext", "disable", "redis"])
+        .output()
+        .unwrap();
+    assert!(
+        dis.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dis.stderr)
+    );
+    assert!(!ext_ini.exists());
+    assert!(ext_ini.with_file_name("20-redis.ini.disabled").exists());
+
+    let en = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_ACTIVE", "8.4.5")
+        .args(["ext", "enable", "redis"])
+        .output()
+        .unwrap();
+    assert!(en.status.success());
+    assert!(ext_ini.exists());
+
+    // uninstall --keep-ini archives user ini
+    let rm_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["uninstall", "8.4.5", "--keep-ini"])
+        .output()
+        .unwrap();
+    assert!(rm_out.status.success());
+    assert!(!root.path().join("versions/8.4.5").exists());
+    assert!(root.path().join("archived-ini/8.4.5.ini").is_file());
+}
+
+#[test]
+fn cli_init_completions_doctor_and_use_env_file() {
+    let root = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core"]);
+
+    // init scripts for all 3 shells
+    for shell in ["bash", "zsh", "fish"] {
+        let out = Command::new(phpup_bin())
+            .env("PHPUP_ROOT", root.path())
+            .args(["init", shell, "--auto", "--prompt"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(txt.contains("PHPUP_ENV_FILE"));
+        assert!(txt.contains("__phpup_prompt"));
+    }
+
+    // use writes PHPUP_ENV_FILE instead of requiring eval of stdout
+    let env_file = root.path().join("env.sh");
+    let use_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_ENV_FILE", &env_file)
+        .env("PHPUP_SHELL", "zsh")
+        .args(["use", "8.4"])
+        .output()
+        .unwrap();
+    assert!(use_out.status.success());
+    let env_txt = fs::read_to_string(&env_file).unwrap();
+    assert!(env_txt.contains("PHPUP_ACTIVE='8.4.5'"));
+    assert!(env_txt.contains("8.4.5/bin"));
+
+    // completions
+    let comp_out = Command::new(phpup_bin())
+        .args(["completions", "zsh"])
+        .output()
+        .unwrap();
+    assert!(comp_out.status.success());
+    assert!(!comp_out.stdout.is_empty());
+
+    // doctor runs cleanly even if some system libs are missing
+    let doc_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success());
+    assert!(String::from_utf8_lossy(&doc_out.stdout).contains("Build tools"));
+}

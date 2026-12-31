@@ -1,0 +1,16 @@
+pub mod auto;
+pub mod builder;
+pub mod clean;
+pub mod cli;
+pub mod composer;
+pub mod config;
+pub mod doctor;
+pub mod ext;
+pub mod fpm;
+pub mod ini;
+pub mod paths;
+pub mod platform;
+pub mod releases;
+pub mod semver;
+pub mod shell;
+pub mod variants;

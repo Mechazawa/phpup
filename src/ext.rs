@@ -1,0 +1,906 @@
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::str::FromStr;
+
+use anyhow::{anyhow, Context, Result};
+use console::style;
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use serde::Deserialize;
+
+use crate::builder::{extract_tarball_into, run_logged_cmd};
+use crate::config::{GlobalConfig, InstallManifest, InstalledExtension};
+use crate::paths::PhpUpPaths;
+use crate::platform::PlatformProbe;
+use crate::releases;
+use crate::semver::{Constraint, PhpVersion};
+use crate::variants;
+
+#[derive(Debug, Clone, Default)]
+pub struct ExtInstallOptions {
+    pub jobs: Option<usize>,
+    pub verbose: bool,
+    pub configure_args: Vec<String>,
+    pub sapi: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtSpec {
+    Pecl {
+        name: String,
+        version: Option<String>,
+    },
+    Pie {
+        package: String,
+        constraint: Option<String>,
+    },
+    Github {
+        repo: String,
+        reference: String,
+    },
+    LocalPath(PathBuf),
+}
+
+impl ExtSpec {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Extension spec cannot be empty"));
+        }
+
+        if trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed.starts_with('/') {
+            return Ok(Self::LocalPath(PathBuf::from(trimmed)));
+        }
+
+        if let Some(gh) = trimmed.strip_prefix("github:") {
+            let (repo, reference) = match gh.split_once('@') {
+                Some((r, rf)) => (r.trim(), rf.trim()),
+                None => (gh.trim(), "main"),
+            };
+            return Ok(Self::Github {
+                repo: repo.to_owned(),
+                reference: reference.to_owned(),
+            });
+        }
+
+        if trimmed.contains('/') {
+            let (pkg, constraint) = match trimmed.split_once('@') {
+                Some((p, c)) => (p.trim(), Some(c.trim().to_owned())),
+                None => (trimmed, None),
+            };
+            return Ok(Self::Pie {
+                package: pkg.to_owned(),
+                constraint,
+            });
+        }
+
+        let (name, version) = match trimmed.split_once('@') {
+            Some((n, v)) => (n.trim(), Some(v.trim().to_owned())),
+            None => (trimmed, None),
+        };
+        Ok(Self::Pecl {
+            name: name.to_owned(),
+            version,
+        })
+    }
+
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Pecl { name, .. } => name.clone(),
+            Self::Pie { package, .. } => package.split('/').nth(1).unwrap_or(package).to_owned(),
+            Self::Github { repo, .. } => repo
+                .split('/')
+                .nth(1)
+                .unwrap_or(repo)
+                .trim_start_matches("php-")
+                .to_owned(),
+            Self::LocalPath(p) => p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ext")
+                .to_owned(),
+        }
+    }
+}
+
+pub fn list_loaded_modules(paths: &PhpUpPaths, version_name: &str) -> Result<BTreeSet<String>> {
+    let php_bin = paths.version_php_bin(version_name);
+    let out = Command::new(&php_bin)
+        .arg("-m")
+        .output()
+        .with_context(|| format!("Failed to run {} -m", php_bin.display()))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "{} -m failed: {}",
+            php_bin.display(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let mut modules = BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('[') {
+            continue;
+        }
+        modules.insert(t.to_ascii_lowercase());
+    }
+    Ok(modules)
+}
+
+pub fn list_extensions(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
+    let loaded = list_loaded_modules(paths, version_name)?;
+    let manifest_path = paths.version_manifest(version_name);
+    let manifest = manifest_path
+        .is_file()
+        .then(|| InstallManifest::load(&manifest_path).ok())
+        .flatten();
+
+    println!(
+        "{} ({})",
+        style("Loaded extensions").bold(),
+        style(version_name).cyan()
+    );
+    let mut names: Vec<_> = loaded.into_iter().collect();
+    names.sort();
+    for chunk in names.chunks(6) {
+        println!("  {}", chunk.join(", "));
+    }
+
+    if let Some(m) = manifest {
+        if !m.extensions.is_empty() {
+            println!("\n{}", style("Managed external extensions").bold());
+            for ext in &m.extensions {
+                let state = if ext.enabled {
+                    style("enabled").green()
+                } else {
+                    style("disabled").yellow()
+                };
+                let ver = ext.version.as_deref().unwrap_or("unknown");
+                let kind = if ext.zend { " (zend)" } else { "" };
+                println!(
+                    "  {:<18} {:<10} [{}] {}{}",
+                    ext.name, ver, state, ext.source, kind
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn install_extension(
+    paths: &PhpUpPaths,
+    cfg: &GlobalConfig,
+    version_name: &str,
+    raw_spec: &str,
+    opts: &ExtInstallOptions,
+) -> Result<InstalledExtension> {
+    let spec = ExtSpec::parse(raw_spec)?;
+    let manifest_path = paths.version_manifest(version_name);
+    let mut manifest = if manifest_path.is_file() {
+        Some(InstallManifest::load(&manifest_path)?)
+    } else {
+        None
+    };
+
+    let target_php_ver = manifest
+        .as_ref()
+        .and_then(|m| PhpVersion::from_str(&m.version).ok())
+        .unwrap_or_else(|| PhpVersion::new(8, 3, 0));
+
+    let work_dir = paths.tmp_dir().join(format!(
+        "ext-{}-{}-{}",
+        spec.display_name(),
+        version_name,
+        std::process::id()
+    ));
+    if work_dir.exists() {
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+    fs::create_dir_all(&work_dir)?;
+
+    let log_path =
+        paths
+            .logs_dir()
+            .join(format!("{}-ext-{}.log", version_name, spec.display_name()));
+    fs::create_dir_all(paths.logs_dir())?;
+
+    let client = releases::http_client()?;
+
+    let fetched = fetch_extension_source(&client, paths, cfg, &spec, &target_php_ver, &work_dir);
+    let fetched = match fetched {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(e);
+        }
+    };
+
+    let ext_src_dir = find_config_m4_dir(&fetched.src_dir).ok_or_else(|| {
+        anyhow!(
+            "Could not locate config.m4 in {}",
+            fetched.src_dir.display()
+        )
+    })?;
+
+    // Build using phpize + ./configure + make + make install
+    let phpize = paths.version_phpize_bin(version_name);
+    let php_config = paths.version_php_config_bin(version_name);
+    if !phpize.is_file() || !php_config.is_file() {
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err(anyhow!(
+            "phpize/php-config missing for PHP '{version_name}' under {}",
+            paths.version_bin_dir(version_name).display()
+        ));
+    }
+
+    let probe = PlatformProbe::detect();
+    let mut env_variants = BTreeSet::new();
+    env_variants.insert(fetched.ext_name.to_ascii_lowercase());
+    let env = probe.build_env_for_php(&target_php_ver, &env_variants, &Default::default());
+
+    let jobs = opts
+        .jobs
+        .or(cfg.jobs)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+        })
+        .max(1);
+
+    let compile_res = (|| -> Result<()> {
+        run_logged_cmd(
+            Command::new(&phpize).current_dir(&ext_src_dir),
+            &env,
+            &log_path,
+            opts.verbose,
+            "phpize",
+        )?;
+
+        let mut cfg_args = vec![format!("--with-php-config={}", php_config.display())];
+        cfg_args.extend(opts.configure_args.iter().cloned());
+        run_logged_cmd(
+            Command::new("./configure")
+                .args(&cfg_args)
+                .current_dir(&ext_src_dir),
+            &env,
+            &log_path,
+            opts.verbose,
+            "configure",
+        )?;
+
+        let make_bin = if which::which("gmake").is_ok() {
+            "gmake"
+        } else {
+            "make"
+        };
+        run_logged_cmd(
+            Command::new(make_bin)
+                .arg(format!("-j{jobs}"))
+                .current_dir(&ext_src_dir),
+            &env,
+            &log_path,
+            opts.verbose,
+            "make",
+        )?;
+        run_logged_cmd(
+            Command::new(make_bin)
+                .arg("install")
+                .current_dir(&ext_src_dir),
+            &env,
+            &log_path,
+            opts.verbose,
+            "make install",
+        )?;
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&work_dir);
+    compile_res.with_context(|| {
+        format!(
+            "Failed to build extension '{}'; full log: {}",
+            fetched.ext_name,
+            log_path.display()
+        )
+    })?;
+
+    // Write conf.d ini file
+    let conf_d = paths.version_conf_d(version_name);
+    fs::create_dir_all(&conf_d)?;
+    let ini_filename = format!("{:02}-{}.ini", fetched.priority, fetched.ext_name);
+    let ini_path = conf_d.join(&ini_filename);
+    let directive = if fetched.zend {
+        "zend_extension"
+    } else {
+        "extension"
+    };
+    let ini_content = format!("{directive}={}.so\n", fetched.ext_name);
+    fs::write(&ini_path, ini_content)?;
+
+    let installed = InstalledExtension {
+        name: fetched.ext_name.clone(),
+        spec: raw_spec.to_owned(),
+        version: fetched.version.clone(),
+        source: fetched.source_kind,
+        zend: fetched.zend,
+        enabled: true,
+        ini_file: Some(ini_filename),
+        configure_args: opts.configure_args.clone(),
+    };
+
+    if let Some(ref mut m) = manifest {
+        m.upsert_extension(installed.clone());
+        m.save(&manifest_path)?;
+    }
+
+    eprintln!(
+        "{} Enabled extension {} ({})",
+        style("✓").green().bold(),
+        installed.name,
+        installed.ini_file.as_deref().unwrap_or("")
+    );
+    Ok(installed)
+}
+
+pub fn uninstall_extension(paths: &PhpUpPaths, version_name: &str, name: &str) -> Result<()> {
+    let conf_d = paths.version_conf_d(version_name);
+    let mut removed_any = false;
+    if conf_d.is_dir() {
+        for entry in fs::read_dir(&conf_d)? {
+            let entry = entry?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if matches_ext_ini(&fname, name) {
+                fs::remove_file(entry.path())?;
+                removed_any = true;
+            }
+        }
+    }
+
+    let manifest_path = paths.version_manifest(version_name);
+    if manifest_path.is_file() {
+        let mut manifest = InstallManifest::load(&manifest_path)?;
+        if manifest.remove_extension(name) {
+            manifest.save(&manifest_path)?;
+            removed_any = true;
+        }
+    }
+
+    if removed_any {
+        println!("Uninstalled extension '{name}' from PHP {version_name}.");
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "Extension '{name}' is not managed on PHP {version_name}."
+        ))
+    }
+}
+
+pub fn set_extension_enabled(
+    paths: &PhpUpPaths,
+    version_name: &str,
+    name: &str,
+    enable: bool,
+) -> Result<()> {
+    let conf_d = paths.version_conf_d(version_name);
+    let mut toggled = false;
+    if conf_d.is_dir() {
+        for entry in fs::read_dir(&conf_d)? {
+            let entry = entry?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !matches_ext_ini(&fname, name) {
+                continue;
+            }
+            let path = entry.path();
+            if enable && fname.ends_with(".ini.disabled") {
+                let target = path.with_file_name(fname.trim_end_matches(".disabled"));
+                fs::rename(&path, &target)?;
+                toggled = true;
+            } else if !enable && fname.ends_with(".ini") {
+                let target = path.with_file_name(format!("{fname}.disabled"));
+                fs::rename(&path, &target)?;
+                toggled = true;
+            } else if (enable && fname.ends_with(".ini"))
+                || (!enable && fname.ends_with(".ini.disabled"))
+            {
+                toggled = true;
+            }
+        }
+    }
+
+    if !toggled {
+        return Err(anyhow!(
+            "No ini file found for extension '{name}' in {}",
+            conf_d.display()
+        ));
+    }
+
+    let manifest_path = paths.version_manifest(version_name);
+    if manifest_path.is_file() {
+        let mut manifest = InstallManifest::load(&manifest_path)?;
+        if let Some(ext) = manifest
+            .extensions
+            .iter_mut()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+        {
+            ext.enabled = enable;
+            manifest.save(&manifest_path)?;
+        }
+    }
+
+    let state_word = if enable { "Enabled" } else { "Disabled" };
+    println!("{state_word} extension '{name}' on PHP {version_name}.");
+    Ok(())
+}
+
+pub fn matches_ext_ini(filename: &str, ext_name: &str) -> bool {
+    let stripped = filename
+        .trim_end_matches(".disabled")
+        .trim_end_matches(".ini");
+    let lower_ext = ext_name.to_ascii_lowercase();
+    let base = stripped
+        .split_once('-')
+        .filter(|(prefix, _)| prefix.chars().all(|c| c.is_ascii_digit()))
+        .map(|(_, rest)| rest)
+        .unwrap_or(stripped);
+    base.eq_ignore_ascii_case(&lower_ext)
+}
+
+struct FetchedExtension {
+    ext_name: String,
+    version: Option<String>,
+    source_kind: String,
+    zend: bool,
+    priority: u8,
+    src_dir: PathBuf,
+}
+
+fn fetch_extension_source(
+    client: &reqwest::blocking::Client,
+    paths: &PhpUpPaths,
+    cfg: &GlobalConfig,
+    spec: &ExtSpec,
+    target_php: &PhpVersion,
+    work_dir: &Path,
+) -> Result<FetchedExtension> {
+    match spec {
+        ExtSpec::LocalPath(p) => {
+            if !p.is_dir() {
+                return Err(anyhow!(
+                    "Local extension directory {} does not exist",
+                    p.display()
+                ));
+            }
+            let ext_name = spec.display_name().to_ascii_lowercase();
+            Ok(FetchedExtension {
+                ext_name,
+                version: None,
+                source_kind: "local".to_owned(),
+                zend: false,
+                priority: 20,
+                src_dir: p.clone(),
+            })
+        }
+        ExtSpec::Github { repo, reference } => {
+            let url = format!("https://github.com/{repo}/archive/{reference}.tar.gz");
+            let archive = work_dir.join("ext-github.tar.gz");
+            releases::download_file(client, &url, &archive, None, repo)?;
+            let src_dir = extract_tarball_into(&archive, &work_dir.join("src"))?;
+            let ext_name = spec.display_name().to_ascii_lowercase();
+            let zend = ext_name == "xdebug" || ext_name == "ddtrace";
+            Ok(FetchedExtension {
+                ext_name,
+                version: Some(reference.clone()),
+                source_kind: "github".to_owned(),
+                zend,
+                priority: if zend { 90 } else { 20 },
+                src_dir,
+            })
+        }
+        ExtSpec::Pie {
+            package,
+            constraint,
+        } => fetch_pie_extension(client, package, constraint.as_deref(), target_php, work_dir),
+        ExtSpec::Pecl { name, version } => {
+            // If it's a bundled PHP core extension and no version is requested, extract only ext/<name>.
+            if version.is_none() && variants::is_bundled_core_ext(name) {
+                return fetch_bundled_extension(client, paths, cfg, target_php, name, work_dir);
+            }
+            fetch_pecl_extension(client, name, version.as_deref(), work_dir)
+        }
+    }
+}
+
+fn fetch_bundled_extension(
+    client: &reqwest::blocking::Client,
+    paths: &PhpUpPaths,
+    cfg: &GlobalConfig,
+    target_php: &PhpVersion,
+    name: &str,
+    work_dir: &Path,
+) -> Result<FetchedExtension> {
+    let resolved = releases::resolve_install_spec(&target_php.to_string(), paths, cfg, false)?;
+    let (url, sha256) = match resolved.source {
+        crate::config::SourceInfo::Release { url, sha256, .. } => (url, sha256),
+        crate::config::SourceInfo::Github { url, .. } | crate::config::SourceInfo::Url { url } => {
+            (url, None)
+        }
+    };
+    let tarball = paths.distfiles_dir().join(&resolved.filename);
+    releases::download_file(
+        client,
+        &url,
+        &tarball,
+        sha256.as_deref(),
+        &resolved.filename,
+    )?;
+
+    let extract_root = work_dir.join("bundled");
+    fs::create_dir_all(&extract_root)?;
+    let ext_member = format!("php-{}/ext/{}", target_php, name);
+    let status = Command::new("tar")
+        .arg("-xf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(&extract_root)
+        .arg(&ext_member)
+        .status()
+        .context("Failed to execute tar for bundled extension")?;
+    if !status.success() {
+        return Err(anyhow!(
+            "Could not extract bundled extension '{name}' from {}",
+            tarball.display()
+        ));
+    }
+
+    let src_dir = extract_root.join(&ext_member);
+    if !cfg.keep_distfiles && cfg.auto_clean {
+        let _ = fs::remove_file(&tarball);
+    }
+
+    Ok(FetchedExtension {
+        ext_name: name.to_ascii_lowercase(),
+        version: Some(target_php.to_string()),
+        source_kind: "bundled".to_owned(),
+        zend: name.eq_ignore_ascii_case("opcache"),
+        priority: 20,
+        src_dir,
+    })
+}
+
+fn fetch_pecl_extension(
+    client: &reqwest::blocking::Client,
+    name: &str,
+    requested_version: Option<&str>,
+    work_dir: &Path,
+) -> Result<FetchedExtension> {
+    let lower = name.to_ascii_lowercase();
+    let version = match requested_version {
+        Some(v) if !matches!(v, "stable" | "latest") => v.to_owned(),
+        _ => {
+            let stable_url = format!("https://pecl.php.net/rest/r/{lower}/stable.txt");
+            let resp = client.get(&stable_url).send()?;
+            if !resp.status().is_success() {
+                return Err(anyhow!(
+                    "PECL extension '{name}' not found (HTTP {} at {stable_url})",
+                    resp.status()
+                ));
+            }
+            resp.text()?.trim().to_owned()
+        }
+    };
+
+    let release_xml_url = format!("https://pecl.php.net/rest/r/{lower}/{version}.xml");
+    let xml_resp = client.get(&release_xml_url).send()?;
+    if !xml_resp.status().is_success() {
+        return Err(anyhow!(
+            "PECL release metadata missing for {name}@{version} (HTTP {})",
+            xml_resp.status()
+        ));
+    }
+    let xml_text = xml_resp.text()?;
+    let download_base = extract_xml_tag(&xml_text, "g")
+        .ok_or_else(|| anyhow!("Missing <g> download URL in PECL metadata for {name}@{version}"))?;
+    let tgz_url = if download_base.ends_with(".tgz") {
+        download_base
+    } else {
+        format!("{download_base}.tgz")
+    };
+
+    let archive = work_dir.join(format!("{lower}-{version}.tgz"));
+    releases::download_file(
+        client,
+        &tgz_url,
+        &archive,
+        None,
+        &format!("{name}@{version}"),
+    )?;
+
+    let extract_root = work_dir.join("src");
+    let src_dir = extract_tarball_into(&archive, &extract_root)?;
+
+    let pkg_xml = if src_dir.join("package.xml").is_file() {
+        fs::read_to_string(src_dir.join("package.xml")).ok()
+    } else if extract_root.join("package.xml").is_file() {
+        fs::read_to_string(extract_root.join("package.xml")).ok()
+    } else {
+        None
+    };
+
+    let zend = pkg_xml
+        .as_deref()
+        .is_some_and(|x| x.contains("<zendextsrcrelease") || x.contains("<zendextbinrelease"))
+        || lower == "xdebug";
+    let ext_name = pkg_xml
+        .as_deref()
+        .and_then(|x| extract_xml_tag(x, "providesextension"))
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or(lower);
+
+    Ok(FetchedExtension {
+        ext_name,
+        version: Some(version),
+        source_kind: "pecl".to_owned(),
+        zend,
+        priority: if zend { 90 } else { 20 },
+        src_dir,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct PackagistResponse {
+    packages: std::collections::HashMap<String, Vec<PackagistRelease>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PackagistRelease {
+    #[serde(default)]
+    version: String,
+    #[serde(default, rename = "type")]
+    pkg_type: String,
+    #[serde(default)]
+    dist: Option<PackagistDist>,
+    #[serde(default)]
+    require: Option<std::collections::HashMap<String, String>>,
+    #[serde(default, rename = "php-ext")]
+    php_ext: Option<PackagistPhpExt>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PackagistDist {
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PackagistPhpExt {
+    #[serde(default, rename = "extension-name")]
+    extension_name: Option<String>,
+    #[serde(default)]
+    priority: Option<u8>,
+}
+
+fn fetch_pie_extension(
+    client: &reqwest::blocking::Client,
+    package: &str,
+    user_constraint: Option<&str>,
+    target_php: &PhpVersion,
+    work_dir: &Path,
+) -> Result<FetchedExtension> {
+    let url = format!("https://repo.packagist.org/p2/{package}.json");
+    let resp = client.get(&url).send()?;
+    if !resp.status().is_success() {
+        return Err(anyhow!(
+            "PIE package '{package}' not found on Packagist (HTTP {})",
+            resp.status()
+        ));
+    }
+    let body: PackagistResponse = resp.json()?;
+    let releases = body
+        .packages
+        .get(package)
+        .ok_or_else(|| anyhow!("Packagist response missing entry for '{package}'"))?;
+
+    let req_constraint = match user_constraint {
+        Some(c) => Some(Constraint::parse(c)?),
+        None => None,
+    };
+
+    // Pick newest stable release matching target PHP (and optional user constraint).
+    let mut candidates: Vec<(PhpVersion, &PackagistRelease)> = Vec::new();
+    for rel in releases {
+        if rel.pkg_type != "php-ext" && rel.pkg_type != "php-ext-zend" {
+            continue;
+        }
+        let Ok(ver) = PhpVersion::from_str(&rel.version) else {
+            continue;
+        };
+        if ver.is_prerelease() && user_constraint.is_none() {
+            continue;
+        }
+        if let Some(ref c) = req_constraint {
+            if !c.matches(&ver) {
+                continue;
+            }
+        }
+        if let Some(php_req) = rel.require.as_ref().and_then(|r| r.get("php")) {
+            if let Ok(c) = Constraint::parse(php_req) {
+                if !c.matches(target_php) {
+                    continue;
+                }
+            }
+        }
+        candidates.push((ver, rel));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let (chosen_ver, chosen) = candidates.into_iter().next().ok_or_else(|| {
+        anyhow!("No compatible PIE release of '{package}' found for PHP {target_php}")
+    })?;
+
+    let dist_url = chosen
+        .dist
+        .as_ref()
+        .ok_or_else(|| anyhow!("PIE package '{package}' {chosen_ver} has no dist archive URL"))?
+        .url
+        .clone();
+
+    let zip_path = work_dir.join("pie.zip");
+    releases::download_file(
+        client,
+        &dist_url,
+        &zip_path,
+        None,
+        &format!("{package}@{chosen_ver}"),
+    )?;
+    let src_dir = extract_zip_into(&zip_path, &work_dir.join("src"))?;
+
+    let zend = chosen.pkg_type == "php-ext-zend";
+    let ext_name = chosen
+        .php_ext
+        .as_ref()
+        .and_then(|p| p.extension_name.clone())
+        .unwrap_or_else(|| package.split('/').nth(1).unwrap_or(package).to_owned())
+        .to_ascii_lowercase();
+    let priority = chosen
+        .php_ext
+        .as_ref()
+        .and_then(|p| p.priority)
+        .unwrap_or(if zend { 90 } else { 20 });
+
+    Ok(FetchedExtension {
+        ext_name,
+        version: Some(chosen_ver.to_string()),
+        source_kind: "pie".to_owned(),
+        zend,
+        priority,
+        src_dir,
+    })
+}
+
+fn extract_zip_into(zip_path: &Path, dest: &Path) -> Result<PathBuf> {
+    let file = File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    fs::create_dir_all(dest)?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let Some(enclosed) = entry.enclosed_name() else {
+            continue;
+        };
+        let out_path = dest.join(enclosed);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out)?;
+        }
+    }
+
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(dest)? {
+        let entry = entry?;
+        if entry.path().is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    if dirs.len() == 1 {
+        Ok(dirs.remove(0))
+    } else {
+        Ok(dest.to_path_buf())
+    }
+}
+
+fn find_config_m4_dir(root: &Path) -> Option<PathBuf> {
+    if root.join("config.m4").is_file() || root.join("config0.m4").is_file() {
+        return Some(root.to_path_buf());
+    }
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(found) = find_config_m4_dir(&p) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut in_target = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if e.name().as_ref() == tag.as_bytes() => {
+                in_target = true;
+            }
+            Ok(Event::Text(e)) if in_target => {
+                return e.unescape().ok().map(|s| s.into_owned());
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == tag.as_bytes() => {
+                in_target = false;
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_extension_specs() {
+        assert_eq!(
+            ExtSpec::parse("redis").unwrap(),
+            ExtSpec::Pecl {
+                name: "redis".to_owned(),
+                version: None
+            }
+        );
+        assert_eq!(
+            ExtSpec::parse("xdebug@3.4.0").unwrap(),
+            ExtSpec::Pecl {
+                name: "xdebug".to_owned(),
+                version: Some("3.4.0".to_owned())
+            }
+        );
+        assert_eq!(
+            ExtSpec::parse("xdebug/xdebug@^3.4").unwrap(),
+            ExtSpec::Pie {
+                package: "xdebug/xdebug".to_owned(),
+                constraint: Some("^3.4".to_owned())
+            }
+        );
+        assert_eq!(
+            ExtSpec::parse("github:phpredis/phpredis@6.1.0").unwrap(),
+            ExtSpec::Github {
+                repo: "phpredis/phpredis".to_owned(),
+                reference: "6.1.0".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn matches_ini_filenames() {
+        assert!(matches_ext_ini("20-redis.ini", "redis"));
+        assert!(matches_ext_ini("90-xdebug.ini.disabled", "xdebug"));
+        assert!(matches_ext_ini("imagick.ini", "imagick"));
+        assert!(!matches_ext_ini("20-redis.ini", "apcu"));
+    }
+
+    #[test]
+    fn extracts_pecl_xml_tags() {
+        let xml = r#"<r><p>redis</p><g>https://pecl.php.net/get/redis-6.4.0</g></r>"#;
+        assert_eq!(
+            extract_xml_tag(xml, "g").as_deref(),
+            Some("https://pecl.php.net/get/redis-6.4.0")
+        );
+    }
+}
