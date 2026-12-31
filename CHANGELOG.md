@@ -4,6 +4,21 @@ All notable changes to `phpup` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-31
+
+### Added
+- **First-class custom library path support (`--lib-dir` and `lib_paths`)** across `phpup install`, `phpup ext install`, `config.toml` (global and per-profile), `.phpup.toml`, `manifest.toml`, `phpup info`, and `phpup doctor`. Wires `<prefix>/bin`, `lib/pkgconfig`, `-L`/`-Wl,-rpath` (omitted for `--static`), and `-I` ahead of system/Homebrew defaults.
+- **VHS terminal recording demo** (`assets/demo.gif`, `assets/demo.tape`, `scripts/demo-setup.sh`, `.github/workflows/demo.yml`) embedded in `README.md` showcasing automatic `cd`-hook PHP switching and prompt integration.
+
+### Fixed
+- **Fish shell `PATH` isolation**: `phpup init fish` now uses `fish_add_path --path --prepend` (and idiomatic `; and test -s`) so `$PHPUP_ROOT/current/bin` does not persist in universal `$fish_user_paths` and shadow per-shell `phpup use`/`auto`/`off` switches.
+- **Auto-switch revert on unmatched projects**: `phpup auto --quiet` now reverts to the global default when moving directly from a matched project into one whose required PHP version is not installed locally.
+- **User build environment preservation**: user-supplied `PKG_CONFIG_PATH`, `PATH`, `LDFLAGS`, `CPPFLAGS`, and `CXXFLAGS` now prepend to auto-detected Homebrew/host values instead of overwriting them, `phpup ext install` inherits `manifest.env` and `manifest.lib_paths`, and preflight/`doctor` header checks honor `-I` paths from `CPPFLAGS`.
+
+### Security
+- **Resolved all RustSec advisories and unmaintained warnings**: upgraded `quick-xml` to `0.43`, `zip` to `9`, `indicatif` to `0.18`, `console` to `0.16`, `toml` to `1`, `shlex` to `2`, and `sha2` to `0.11`, and replaced `chrono` with `jiff 1` (removing `number_prefix` and `chrono` from `Cargo.lock`).
+- **Faster CI security audit**: switched `.github/workflows/ci.yml` from `rustsec/audit-check@v2` to `taiki-e/install-action@v2` (`cargo-audit`) + `cargo-audit audit`, clearing the missing `checks: write` failure and Node 20 deprecation warning.
+
 ## [1.1.0] - 2026-12-31
 
 ### Added

@@ -705,7 +705,7 @@ fn cli_self_update_help_and_version() {
 
     let ver_out = Command::new(phpup_bin()).arg("--version").output().unwrap();
     assert!(ver_out.status.success());
-    assert!(String::from_utf8_lossy(&ver_out.stdout).contains("1.1.0"));
+    assert!(String::from_utf8_lossy(&ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
 }
 
 #[test]

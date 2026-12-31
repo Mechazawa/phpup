@@ -18,7 +18,7 @@ Supports PHP **7.4+** (CLI and FPM).
 curl -fsSL https://raw.githubusercontent.com/Mechazawa/phpup/master/install.sh | sh
 ```
 
-Prebuilt binaries include SHA-256 checksums and GitHub build provenance attestations for Apple Silicon, Intel macOS, Linux x86_64, and Linux ARM64. Override the version or install path with `PHPUP_VERSION=v1.1.0` or `PHPUP_INSTALL_DIR=/usr/local/bin` (set `PHPUP_VERIFY_ATTESTATION=1` to require `gh attestation verify`).
+Prebuilt binaries include SHA-256 checksums and GitHub build provenance attestations for Apple Silicon, Intel macOS, Linux x86_64, and Linux ARM64. Override the version or install path with `PHPUP_VERSION=v1.1.1` or `PHPUP_INSTALL_DIR=/usr/local/bin` (set `PHPUP_VERIFY_ATTESTATION=1` to require `gh attestation verify`).
 
 Update an existing install anytime:
 
@@ -32,7 +32,7 @@ Verify a downloaded release archive manually:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify phpup-v1.1.0-<target>.tar.gz --repo Mechazawa/phpup
+gh attestation verify phpup-v1.1.1-<target>.tar.gz --repo Mechazawa/phpup
 ```
 
 From source:
