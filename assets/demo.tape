@@ -23,9 +23,9 @@ Type 'export PHPUP_ROOT="$HOME/.phpup"'
 Enter
 Type 'mkdir -p "$HOME" && sh "$REPO_DIR/scripts/demo-setup.sh" "$HOME"'
 Enter
-Type 'eval "$(phpup init bash)"'
+Type 'eval "$(phpup init bash --auto --prompt)"'
 Enter
-Type "export PS1='\[\e[38;5;111m\]\W\[\e[0m\] \[\e[38;5;114m\]❯\[\e[0m\] '"
+Type "export PS1='\[\e[38;5;111m\]\W\[\e[0m\] \[\e[38;5;183m\]$(__phpup_prompt)\[\e[0m\] \[\e[38;5;114m\]❯\[\e[0m\] '"
 Enter
 Type 'cd "$HOME" && clear'
 Enter
@@ -34,11 +34,11 @@ Show
 
 Type "phpup list"
 Enter
-Sleep 1.6s
+Sleep 1.5s
 
 Type "phpup info 8.4"
 Enter
-Sleep 2.2s
+Sleep 2.0s
 
 Type "clear"
 Enter
@@ -48,13 +48,17 @@ Type "cat app/composer.json"
 Enter
 Sleep 1.4s
 
-Type "cd app && phpup auto --check"
+Type "cd app/src"
 Enter
-Sleep 2.0s
+Sleep 1.4s
 
-Type "phpup auto && php -v"
+Type "php -v"
 Enter
-Sleep 2.0s
+Sleep 1.6s
+
+Type "cd ~"
+Enter
+Sleep 1.4s
 
 Type "phpup clean --all --dry-run"
 Enter

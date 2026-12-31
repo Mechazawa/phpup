@@ -10,7 +10,7 @@ mkdir -p \
   "${PHPUP_ROOT}/cache/distfiles" \
   "${PHPUP_ROOT}/logs" \
   "${PHPUP_ROOT}/tmp/build-8.4.12-old" \
-  "${HOME_DIR}/app"
+  "${HOME_DIR}/app/src"
 
 seed_version() {
   ver="$1"
