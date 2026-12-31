@@ -13,6 +13,7 @@ use crate::shell::ShellKind;
 struct ToolCheck {
     bin: &'static str,
     label: &'static str,
+    optional: bool,
     brew: &'static str,
     apt: &'static str,
     dnf: &'static str,
@@ -24,6 +25,7 @@ const REQUIRED_TOOLS: &[ToolCheck] = &[
     ToolCheck {
         bin: "cc",
         label: "C compiler",
+        optional: false,
         brew: "",
         apt: "build-essential",
         dnf: "gcc",
@@ -33,6 +35,7 @@ const REQUIRED_TOOLS: &[ToolCheck] = &[
     ToolCheck {
         bin: "c++",
         label: "C++ compiler (for intl)",
+        optional: false,
         brew: "",
         apt: "build-essential",
         dnf: "gcc-c++",
@@ -42,6 +45,7 @@ const REQUIRED_TOOLS: &[ToolCheck] = &[
     ToolCheck {
         bin: "make",
         label: "make / gmake",
+        optional: false,
         brew: "",
         apt: "make",
         dnf: "make",
@@ -51,6 +55,7 @@ const REQUIRED_TOOLS: &[ToolCheck] = &[
     ToolCheck {
         bin: "autoconf",
         label: "autoconf",
+        optional: false,
         brew: "autoconf",
         apt: "autoconf",
         dnf: "autoconf",
@@ -60,6 +65,7 @@ const REQUIRED_TOOLS: &[ToolCheck] = &[
     ToolCheck {
         bin: "bison",
         label: "bison",
+        optional: true,
         brew: "bison",
         apt: "bison",
         dnf: "bison",
@@ -69,6 +75,7 @@ const REQUIRED_TOOLS: &[ToolCheck] = &[
     ToolCheck {
         bin: "re2c",
         label: "re2c",
+        optional: true,
         brew: "re2c",
         apt: "re2c",
         dnf: "re2c",
@@ -78,6 +85,7 @@ const REQUIRED_TOOLS: &[ToolCheck] = &[
     ToolCheck {
         bin: "pkg-config",
         label: "pkg-config",
+        optional: false,
         brew: "pkg-config",
         apt: "pkg-config",
         dnf: "pkgconf-pkg-config",
@@ -87,6 +95,7 @@ const REQUIRED_TOOLS: &[ToolCheck] = &[
     ToolCheck {
         bin: "tar",
         label: "tar",
+        optional: false,
         brew: "",
         apt: "tar",
         dnf: "tar",
@@ -103,7 +112,7 @@ pub fn run_doctor(
 ) -> Result<()> {
     let probe = PlatformProbe::detect();
     println!(
-        "{} ({:?}, {}, pkg manager: {:?})",
+        "{} ({}, {}, pkg manager: {})",
         style("phpup doctor").bold(),
         probe.os,
         probe.arch,
@@ -197,6 +206,21 @@ pub fn run_doctor(
             println!(
                 "  {}  {:<28} ({})",
                 style("OK").green(),
+                tool.label,
+                tool.bin
+            );
+        } else if tool.optional {
+            let extra = if tool.bin == "bison"
+                && probe.os == OsKind::MacOs
+                && which::which("bison").is_ok()
+            {
+                " (system bison 2.3; install Homebrew bison 3+ for git/nightly builds)"
+            } else {
+                " (only needed for git/nightly builds)"
+            };
+            println!(
+                "  {}   {:<28} ({}){extra}",
+                style("OPT").yellow(),
                 tool.label,
                 tool.bin
             );
@@ -335,6 +359,37 @@ pub fn run_doctor(
                 "  Run `{}` to recompile broken installations against current libraries.",
                 style("phpup rebuild --broken").cyan()
             );
+        }
+    }
+
+    if probe.os == OsKind::MacOs && probe.pkg_manager == PackageManager::Brew {
+        let mut brew_formulas: BTreeSet<String> = BTreeSet::new();
+        let mut all_variants = variants_to_check.clone();
+        for entry in &installed {
+            let mp = paths.version_manifest(&entry.name);
+            if let Ok(m) = InstallManifest::load(&mp) {
+                all_variants.extend(m.variants);
+            }
+        }
+        for v_name in &all_variants {
+            if let Some(def) = crate::variants::find_variant(v_name) {
+                for dep in def.deps {
+                    for f in dep.brew {
+                        brew_formulas.insert((*f).to_owned());
+                    }
+                }
+            }
+        }
+        for extra in ["openssl@3", "openssl@1.1", "capstone", "imagemagick"] {
+            brew_formulas.insert(extra.to_owned());
+        }
+        let at_risk = probe.brew_formulas_at_autoremove_risk(&brew_formulas);
+        if !at_risk.is_empty() {
+            println!("\n{}", style("Homebrew autoremove protection").bold());
+            println!(
+                "  The following linked formulae were installed as dependencies and may be removed by `brew autoremove`:"
+            );
+            println!("    brew tab --installed-on-request {}", at_risk.join(" "));
         }
     }
 

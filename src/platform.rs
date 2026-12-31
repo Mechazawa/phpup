@@ -15,6 +15,16 @@ pub enum OsKind {
     Other,
 }
 
+impl std::fmt::Display for OsKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MacOs => "macOS",
+            Self::Linux => "Linux",
+            Self::Other => "Other",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageManager {
     Brew,
@@ -23,6 +33,19 @@ pub enum PackageManager {
     Pacman,
     Apk,
     Unknown,
+}
+
+impl std::fmt::Display for PackageManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Brew => "Homebrew",
+            Self::Apt => "apt",
+            Self::Dnf => "dnf",
+            Self::Pacman => "pacman",
+            Self::Apk => "apk",
+            Self::Unknown => "unknown",
+        })
+    }
 }
 
 impl PackageManager {
@@ -93,6 +116,36 @@ impl PlatformProbe {
         let root = self.brew_prefix.as_ref()?;
         let opt_path = root.join("opt").join(formula);
         opt_path.is_dir().then_some(opt_path)
+    }
+
+    /// Return Homebrew formula names whose `INSTALL_RECEIPT.json` records
+    /// `"installed_on_request": false`, meaning `brew autoremove` could remove them.
+    pub fn brew_formulas_at_autoremove_risk(&self, formulas: &BTreeSet<String>) -> Vec<String> {
+        let mut at_risk = BTreeSet::new();
+        for formula in formulas {
+            let Some(prefix) = self.brew_formula_prefix(formula) else {
+                continue;
+            };
+            let receipt_path = prefix.join("INSTALL_RECEIPT.json");
+            let Ok(raw) = fs::read_to_string(&receipt_path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if val
+                .get("installed_on_request")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            {
+                let name = prefix
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(formula);
+                at_risk.insert(name.to_owned());
+            }
+        }
+        at_risk.into_iter().collect()
     }
 
     pub fn header_exists(&self, rel_header: &str) -> bool {
@@ -1010,5 +1063,45 @@ mod tests {
         ]);
         assert_eq!(merged, vec!["/a", "/b", "/c"]);
         assert_eq!(expand_lib_path("  /opt/ssl  "), PathBuf::from("/opt/ssl"));
+    }
+
+    #[test]
+    fn detects_brew_formulas_at_autoremove_risk() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let opt = tmp.path().join("opt");
+        let gd = opt.join("gd");
+        let curl = opt.join("curl");
+        fs::create_dir_all(&gd).unwrap();
+        fs::create_dir_all(&curl).unwrap();
+        fs::write(
+            gd.join("INSTALL_RECEIPT.json"),
+            r#"{"installed_on_request": false}"#,
+        )
+        .unwrap();
+        fs::write(
+            curl.join("INSTALL_RECEIPT.json"),
+            r#"{"installed_on_request": true}"#,
+        )
+        .unwrap();
+
+        let mut brew_opt_entries = BTreeMap::new();
+        brew_opt_entries.insert("gd".to_owned(), gd);
+        brew_opt_entries.insert("curl".to_owned(), curl);
+        let probe = PlatformProbe {
+            os: OsKind::MacOs,
+            arch: "aarch64".to_owned(),
+            brew_prefix: Some(tmp.path().to_path_buf()),
+            brew_opt_entries,
+            pkg_manager: PackageManager::Brew,
+            multiarch_libdir: None,
+        };
+
+        let formulas = BTreeSet::from(["gd".to_owned(), "curl".to_owned(), "missing".to_owned()]);
+        assert_eq!(
+            probe.brew_formulas_at_autoremove_risk(&formulas),
+            vec!["gd"]
+        );
+        assert_eq!(OsKind::MacOs.to_string(), "macOS");
+        assert_eq!(PackageManager::Brew.to_string(), "Homebrew");
     }
 }
