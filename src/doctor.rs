@@ -216,9 +216,11 @@ pub fn run_doctor(
     let extra_pc_paths: Vec<std::path::PathBuf> = env_map
         .get("PKG_CONFIG_PATH")
         .map_or_default(|s| env::split_paths(s).collect());
+    let extra_include_dirs =
+        crate::platform::extract_include_dirs(env_map.get("CPPFLAGS").map(String::as_str));
 
     let missing_map: BTreeMap<String, Vec<String>> = probe
-        .missing_variant_deps(&variants_to_check, &extra_pc_paths)
+        .missing_variant_deps(&variants_to_check, &extra_pc_paths, &extra_include_dirs)
         .into_iter()
         .collect();
 

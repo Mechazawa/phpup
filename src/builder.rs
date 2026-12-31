@@ -459,8 +459,11 @@ pub fn preflight_check(plan: &BuildPlan, probe: &PlatformProbe) -> PreflightRepo
         .build_env
         .get("PKG_CONFIG_PATH")
         .map_or_default(|s| std::env::split_paths(s).collect());
+    let extra_include_dirs =
+        crate::platform::extract_include_dirs(plan.build_env.get("CPPFLAGS").map(String::as_str));
 
-    let missing_variants = probe.missing_variant_deps(&plan.enabled_variants, &extra_pc_paths);
+    let missing_variants =
+        probe.missing_variant_deps(&plan.enabled_variants, &extra_pc_paths, &extra_include_dirs);
     for (_, vp) in &missing_variants {
         for p in vp {
             pkgs.insert(p.clone());

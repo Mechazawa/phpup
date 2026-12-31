@@ -96,13 +96,22 @@ impl PlatformProbe {
     }
 
     pub fn header_exists(&self, rel_header: &str) -> bool {
-        let mut include_dirs = vec![
+        self.header_exists_with_extra(rel_header, &[])
+    }
+
+    pub fn header_exists_with_extra(
+        &self,
+        rel_header: &str,
+        extra_include_dirs: &[PathBuf],
+    ) -> bool {
+        let mut include_dirs: Vec<PathBuf> = extra_include_dirs.to_vec();
+        include_dirs.extend([
             PathBuf::from("/usr/include"),
             PathBuf::from("/usr/local/include"),
             PathBuf::from("/usr/include/x86_64-linux-gnu"),
             PathBuf::from("/usr/include/aarch64-linux-gnu"),
             PathBuf::from("/usr/include/arm-linux-gnueabihf"),
-        ];
+        ]);
         if let Some(ref brew) = self.brew_prefix {
             include_dirs.push(brew.join("include"));
         }
@@ -138,6 +147,7 @@ impl PlatformProbe {
         &self,
         enabled_variants: &BTreeSet<String>,
         extra_pc_paths: &[PathBuf],
+        extra_include_dirs: &[PathBuf],
     ) -> Vec<(String, Vec<String>)> {
         let mut missing = Vec::new();
         for v_name in enabled_variants {
@@ -157,14 +167,20 @@ impl PlatformProbe {
                             .pkg_config
                             .iter()
                             .any(|pc| self.pkg_config_exists(pc, extra_pc_paths))
-                        || dep.headers.iter().any(|h| self.header_exists(h))
+                        || dep
+                            .headers
+                            .iter()
+                            .any(|h| self.header_exists_with_extra(h, extra_include_dirs))
                 } else {
                     (dep.pkg_config.is_empty() && dep.headers.is_empty())
                         || dep
                             .pkg_config
                             .iter()
                             .any(|pc| self.pkg_config_exists(pc, extra_pc_paths))
-                        || dep.headers.iter().any(|h| self.header_exists(h))
+                        || dep
+                            .headers
+                            .iter()
+                            .any(|h| self.header_exists_with_extra(h, extra_include_dirs))
                 };
                 if !ok {
                     let pkgs = match self.pkg_manager {
@@ -398,52 +414,42 @@ impl PlatformProbe {
             }
         }
 
-        if !pkg_paths.is_empty() {
+        // Prepend user-provided path/flag env vars so they take priority without clobbering
+        // auto-detected Homebrew paths or host environment flags.
+        let merged_pkg_paths = prepend_user_paths(user_env.get("PKG_CONFIG_PATH"), pkg_paths);
+        if !merged_pkg_paths.is_empty() {
             env_map.insert(
                 "PKG_CONFIG_PATH".to_owned(),
-                join_paths(&pkg_paths, env::var_os("PKG_CONFIG_PATH")),
+                join_paths(&merged_pkg_paths, env::var_os("PKG_CONFIG_PATH")),
             );
         }
-        if !path_prefixes.is_empty() {
+        let merged_path_prefixes = prepend_user_paths(user_env.get("PATH"), path_prefixes);
+        if !merged_path_prefixes.is_empty() {
             env_map.insert(
                 "PATH".to_owned(),
-                join_paths(&path_prefixes, env::var_os("PATH")),
+                join_paths(&merged_path_prefixes, env::var_os("PATH")),
             );
         }
-        if !ldflags.is_empty() {
-            let mut combined = ldflags.join(" ");
-            if let Ok(existing) = env::var("LDFLAGS") {
-                if !existing.trim().is_empty() {
-                    combined.push(' ');
-                    combined.push_str(existing.trim());
-                }
+        for (key, detected) in [
+            ("LDFLAGS", ldflags),
+            ("CPPFLAGS", cppflags),
+            ("CXXFLAGS", cxxflags),
+        ] {
+            if let Some(combined) =
+                merge_flags(user_env.get(key), &detected, env::var(key).ok().as_deref())
+            {
+                env_map.insert(key.to_owned(), combined);
             }
-            env_map.insert("LDFLAGS".to_owned(), combined);
-        }
-        if !cppflags.is_empty() {
-            let mut combined = cppflags.join(" ");
-            if let Ok(existing) = env::var("CPPFLAGS") {
-                if !existing.trim().is_empty() {
-                    combined.push(' ');
-                    combined.push_str(existing.trim());
-                }
-            }
-            env_map.insert("CPPFLAGS".to_owned(), combined);
-        }
-        if !cxxflags.is_empty() {
-            let mut combined = cxxflags.join(" ");
-            if let Ok(existing) = env::var("CXXFLAGS") {
-                if !existing.trim().is_empty() {
-                    combined.push(' ');
-                    combined.push_str(existing.trim());
-                }
-            }
-            env_map.insert("CXXFLAGS".to_owned(), combined);
         }
 
-        // Explicit user env overrides win last.
+        // All other explicit user env overrides win verbatim.
         for (k, v) in user_env {
-            env_map.insert(k.clone(), v.clone());
+            if !matches!(
+                k.as_str(),
+                "PKG_CONFIG_PATH" | "PATH" | "LDFLAGS" | "CPPFLAGS" | "CXXFLAGS"
+            ) {
+                env_map.insert(k.clone(), v.clone());
+            }
         }
 
         env_map
@@ -578,11 +584,81 @@ fn detect_multiarch_libdir() -> Option<String> {
     None
 }
 
+fn prepend_user_paths(user_val: Option<&String>, detected: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(raw) = user_val {
+        for p in env::split_paths(raw) {
+            if !p.as_os_str().is_empty() {
+                out.push(p);
+            }
+        }
+    }
+    out.extend(detected);
+    out
+}
+
+fn merge_flags(
+    user_val: Option<&String>,
+    detected: &[String],
+    host_val: Option<&str>,
+) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(u) = user_val.map(String::as_str).map(str::trim) {
+        if !u.is_empty() {
+            parts.push(u);
+        }
+    }
+    for f in detected {
+        let trimmed = f.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    if let Some(h) = host_val.map(str::trim) {
+        if !h.is_empty() {
+            parts.push(h);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Extract `-I/path` and `-I /path` include directories from `CPPFLAGS` (falling back to the
+/// host `CPPFLAGS` environment variable when `cppflags` is `None`).
+pub fn extract_include_dirs(cppflags: Option<&str>) -> Vec<PathBuf> {
+    let host = env::var("CPPFLAGS").ok();
+    let mut dirs = Vec::new();
+    for raw in cppflags.into_iter().chain(host.as_deref()) {
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        let mut i = 0;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if tok == "-I" {
+                if let Some(next) = tokens.get(i + 1) {
+                    if !next.is_empty() {
+                        dirs.push(PathBuf::from(next));
+                    }
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(rest) = tok.strip_prefix("-I") {
+                if !rest.is_empty() {
+                    dirs.push(PathBuf::from(rest));
+                }
+            }
+            i += 1;
+        }
+    }
+    dirs
+}
+
 fn join_paths(prefixes: &[PathBuf], existing: Option<std::ffi::OsString>) -> String {
-    let mut parts: Vec<String> = prefixes
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
+    let mut parts: Vec<String> = Vec::new();
+    for p in prefixes {
+        let s = p.to_string_lossy().into_owned();
+        if !s.is_empty() && !parts.contains(&s) {
+            parts.push(s);
+        }
+    }
     if let Some(ex) = existing {
         for p in env::split_paths(&ex) {
             let s = p.to_string_lossy().into_owned();
@@ -725,5 +801,82 @@ mod tests {
             Some(PathBuf::from("/opt/homebrew/opt/openssl@1.1"))
         );
         assert_eq!(lookup_brew_formula(&entries, "missing"), None);
+    }
+
+    #[test]
+    fn build_env_prepends_user_env_without_clobbering_detected_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let brew = tmp.path().join("homebrew");
+        let ssl = brew.join("opt/openssl@3");
+        fs::create_dir_all(ssl.join("lib/pkgconfig")).unwrap();
+        fs::create_dir_all(ssl.join("include")).unwrap();
+        fs::create_dir_all(brew.join("lib/pkgconfig")).unwrap();
+        fs::create_dir_all(brew.join("include")).unwrap();
+
+        let mut brew_opt_entries = BTreeMap::new();
+        brew_opt_entries.insert("openssl@3".to_owned(), ssl.clone());
+        let probe = PlatformProbe {
+            os: OsKind::MacOs,
+            arch: "aarch64".to_owned(),
+            brew_prefix: Some(brew.clone()),
+            brew_opt_entries,
+            pkg_manager: PackageManager::Brew,
+            multiarch_libdir: None,
+        };
+
+        let mut user_env = BTreeMap::new();
+        user_env.insert(
+            "PKG_CONFIG_PATH".to_owned(),
+            "/custom/lib/pkgconfig".to_owned(),
+        );
+        user_env.insert("LDFLAGS".to_owned(), "-L/custom/lib".to_owned());
+        user_env.insert("CPPFLAGS".to_owned(), "-I/custom/include".to_owned());
+        user_env.insert("CC".to_owned(), "clang".to_owned());
+
+        let env_map =
+            probe.build_env_for_php(&PhpVersion::new(8, 4, 0), &BTreeSet::new(), &user_env);
+        let pc = env_map.get("PKG_CONFIG_PATH").unwrap();
+        assert!(pc.starts_with("/custom/lib/pkgconfig:"), "got: {pc}");
+        assert!(
+            pc.contains(&ssl.join("lib/pkgconfig").display().to_string()),
+            "got: {pc}"
+        );
+        let ld = env_map.get("LDFLAGS").unwrap();
+        assert!(ld.starts_with("-L/custom/lib "), "got: {ld}");
+        assert!(
+            ld.contains(&format!("-L{}", ssl.join("lib").display())),
+            "got: {ld}"
+        );
+        let cpp = env_map.get("CPPFLAGS").unwrap();
+        assert!(cpp.starts_with("-I/custom/include "), "got: {cpp}");
+        assert!(
+            cpp.contains(&format!("-I{}", ssl.join("include").display())),
+            "got: {cpp}"
+        );
+        assert_eq!(env_map.get("CC").map(String::as_str), Some("clang"));
+    }
+
+    #[test]
+    fn extract_include_dirs_and_header_lookup_honor_custom_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let custom_inc = tmp.path().join("inc");
+        fs::create_dir_all(custom_inc.join("custompkg")).unwrap();
+        fs::write(custom_inc.join("custompkg/test.h"), "").unwrap();
+
+        let flags = format!("-O2 -I/foo/include -I {}", custom_inc.display());
+        let dirs = extract_include_dirs(Some(&flags));
+        assert!(dirs.contains(&PathBuf::from("/foo/include")));
+        assert!(dirs.contains(&custom_inc));
+
+        let probe = PlatformProbe {
+            os: OsKind::Linux,
+            arch: "x86_64".to_owned(),
+            brew_prefix: None,
+            brew_opt_entries: BTreeMap::new(),
+            pkg_manager: PackageManager::Apt,
+            multiarch_libdir: None,
+        };
+        assert!(probe.header_exists_with_extra("custompkg/test.h", &dirs));
+        assert!(!probe.header_exists_with_extra("custompkg/test.h", &[]));
     }
 }
