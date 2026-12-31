@@ -10,6 +10,8 @@ Install, switch, and upgrade PHP versions and extensions on macOS and Linux.
 
 Supports PHP **7.4+** (CLI and FPM).
 
+![phpup demo](assets/demo.gif)
+
 ## Install
 
 ```bash
