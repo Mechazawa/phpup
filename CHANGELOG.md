@@ -4,6 +4,28 @@ All notable changes to `phpup` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-31
+
+### Changed
+- **Switch-only `phpup auto` and project-aware bare `phpup install`**: removed `--install`, `--latest`, `--profile`, and `-v` from `phpup auto`. Running `phpup install` inside a project without a version argument now detects project files and installs the matching PHP version or missing extensions, accepting the full build flags (`-j`, `--dry-run`, `--lib-dir`, `--static`, `--latest`, `--no-dev`, `--profile`, `--with`/`--without`, `--sapi`, `--ext`).
+- **Compact `phpup install --dry-run` output**: auto-configured build environment variables are now summarized as a count by default; pass `-v`/`--verbose` to inspect the full environment.
+- **README cleanup**: tightened and clarified the intro bullet list.
+
+### Added
+- **Optional CGI SAPI support (`--sapi cgi`)**: builds, smoke-tests, and health-checks `bin/php-cgi`, and recognizes CGI-only installs.
+- **Optional shell auto-switch notices**: added `--notify-switch` and `--notify-missing` to `phpup init <shell> --auto` and `phpup auto --quiet` (remains silent by default).
+- **Stable minor-series symlinks**: maintains relative `versions/<major>.<minor> -> <latest-patch>` symlinks on install, upgrade/rebuild, and uninstall, displayed as `Stable:` in `phpup info`.
+- **Additional CLI flags**: added `-j`/`--jobs` to `phpup upgrade` and `--php` to `phpup ext list`.
+- **Homebrew `autoremove` protection warning in `phpup doctor`**: inspects `INSTALL_RECEIPT.json` for linked formulae (including `capstone`, `gd`, `libzip`, `openssl@3`, and `imagemagick`) and prints a `brew tab --installed-on-request ...` command for any not marked as installed on request.
+- **Git commit hash in non-tag `--version` builds**: `build.rs` embeds the short commit SHA in `--version` and `self-update --check` for non-tag builds while emitting clean semver on exact git tags.
+
+### Fixed
+- **Fish `__phpup_prompt` shadowing**: changed `read -l ver` to `read ver` so the default PHP version displays before the first switch.
+- **Hyphenated INI values in `phpup ini set`**: enabled `allow_hyphen_values` so commands like `phpup ini set memory_limit -1` work without `--`.
+- **`phpup fpm status` visibility**: without `--all`, now always lists running FPM pools for other installed versions alongside the active version.
+- **`phpup doctor` labels and optional build tools**: formatted OS and package-manager names (`macOS`, `Homebrew`, etc.) and marked `bison`/`re2c` as optional (`OPT`) for release tarball builds.
+- **Lowered MSRV to Rust 1.89**: replaced 14 `map_or_default` calls requiring newer toolchains and declared `rust-version = "1.89"` in `Cargo.toml`.
+
 ## [1.1.1] - 2026-12-31
 
 ### Added
