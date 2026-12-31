@@ -94,6 +94,7 @@ phpup install 8.4 --ext redis,xdebug/xdebug        # install extensions after bu
 phpup install 8.4 --name 8.4-zts --with zts        # custom install name
 phpup install 8.4 --from 8.3                       # copy setup from another install
 phpup install 8.4 --static --sapi cli              # static build
+phpup install 7.4 --lib-dir /opt/openssl-1.1       # custom library prefix
 phpup install 8.4 --dry-run                        # preview flags and missing deps
 phpup install 8.4 --no-preflight                   # skip dependency check
 phpup install github:php/php-src@master --name nightly
@@ -141,6 +142,7 @@ phpup ext install xdebug@3.4.0               # PECL pinned version
 phpup ext install xdebug/xdebug              # PIE (Packagist)
 phpup ext install github:phpredis/phpredis   # GitHub (defaults to HEAD)
 phpup ext install bcmath                     # bundled core extension
+phpup ext install imagick --lib-dir /opt/imagemagick
 phpup ext uninstall redis
 phpup ext enable xdebug
 phpup ext disable xdebug
@@ -173,15 +175,19 @@ default_profile = "default"
 auto_clean = true
 keep_distfiles = false
 release_cache_ttl_hours = 24
+# lib_paths = ["/opt/openssl-1.1"]
 
 [profiles.default]
 sapis = ["cli", "fpm"]
 variants = ["curl", "dom", "gd", "intl", "mbstring", "mysql", "opcache", "openssl", "pdo", "pgsql", "sqlite", "zip", "zlib"]
 extensions = ["redis", "xdebug/xdebug"]
+# lib_paths = ["/opt/custom-icu"]
 
 [profiles.default.ini]
 memory_limit = "512M"
 ```
+
+`--lib-dir` (repeatable or comma-separated) and `lib_paths` (in global config, profiles, or `.phpup.toml`) automatically wire `<prefix>/bin`, `lib/pkgconfig`, `-L`/`-Wl,-rpath`, and `-I` ahead of system/Homebrew defaults, skip `-Wl,-rpath` on `--static` builds, persist in `manifest.toml`, and apply to `upgrade`, `rebuild`, `ext install`, and `doctor`.
 
 ### `.phpup.toml`
 
