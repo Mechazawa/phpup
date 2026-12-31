@@ -61,8 +61,16 @@ pub fn set_default_version(paths: &PhpUpPaths, name: &str) -> Result<()> {
 }
 
 /// If invoked through the `phpup` shell wrapper (`PHPUP_ENV_FILE` is set), writes clean shell
-/// statements to update `PATH` and `PHPUP_ACTIVE` without polluting stdout.
+/// statements to update `PATH`, `PHPUP_ACTIVE`, and `PHPUP_AUTO_ACTIVE` without polluting stdout.
 pub fn write_env_file_if_requested(paths: &PhpUpPaths, version_name: Option<&str>) -> Result<bool> {
+    write_env_file_if_requested_with_mode(paths, version_name, false)
+}
+
+pub fn write_env_file_if_requested_with_mode(
+    paths: &PhpUpPaths,
+    version_name: Option<&str>,
+    auto_active: bool,
+) -> Result<bool> {
     let Ok(env_file) = env::var("PHPUP_ENV_FILE") else {
         return Ok(false);
     };
@@ -77,7 +85,7 @@ pub fn write_env_file_if_requested(paths: &PhpUpPaths, version_name: Option<&str
         _ => ShellKind::from_env(),
     };
 
-    let script = render_env_update(paths, shell, version_name);
+    let script = render_env_update_with_mode(paths, shell, version_name, auto_active);
     fs::write(&env_file, script)
         .with_context(|| format!("Failed to write shell env file {env_file}"))?;
     Ok(true)
@@ -88,6 +96,15 @@ pub fn render_env_update(
     shell: ShellKind,
     version_name: Option<&str>,
 ) -> String {
+    render_env_update_with_mode(paths, shell, version_name, false)
+}
+
+pub fn render_env_update_with_mode(
+    paths: &PhpUpPaths,
+    shell: ShellKind,
+    version_name: Option<&str>,
+    auto_active: bool,
+) -> String {
     let existing = env::var_os("PATH").unwrap_or_default();
     let new_path = rewrite_path(paths.root(), &existing, version_name);
     let path_str = new_path.to_string_lossy();
@@ -95,15 +112,20 @@ pub fn render_env_update(
     match shell {
         ShellKind::Bash | ShellKind::Zsh => {
             let escaped_path = shell_escape_single(&path_str);
+            let auto_line = if auto_active {
+                "export PHPUP_AUTO_ACTIVE=1\n"
+            } else {
+                "unset PHPUP_AUTO_ACTIVE\n"
+            };
             match version_name {
                 Some(name) if name != "system" => {
                     let escaped_name = shell_escape_single(name);
                     format!(
-                        "export PATH='{escaped_path}'\nexport PHPUP_ACTIVE='{escaped_name}'\nhash -r 2>/dev/null || true\n"
+                        "export PATH='{escaped_path}'\nexport PHPUP_ACTIVE='{escaped_name}'\n{auto_line}hash -r 2>/dev/null || true\n"
                     )
                 }
                 _ => format!(
-                    "export PATH='{escaped_path}'\nunset PHPUP_ACTIVE\nhash -r 2>/dev/null || true\n"
+                    "export PATH='{escaped_path}'\nunset PHPUP_ACTIVE\n{auto_line}hash -r 2>/dev/null || true\n"
                 ),
             }
         }
@@ -112,12 +134,19 @@ pub fn render_env_update(
                 .map(|p| format!("'{}'", shell_escape_single(&p.to_string_lossy())))
                 .collect();
             let joined = escaped_parts.join(" ");
+            let auto_line = if auto_active {
+                "set -gx PHPUP_AUTO_ACTIVE 1\n"
+            } else {
+                "set -e PHPUP_AUTO_ACTIVE\n"
+            };
             match version_name {
                 Some(name) if name != "system" => {
                     let escaped_name = shell_escape_single(name);
-                    format!("set -gx PATH {joined}\nset -gx PHPUP_ACTIVE '{escaped_name}'\n")
+                    format!(
+                        "set -gx PATH {joined}\nset -gx PHPUP_ACTIVE '{escaped_name}'\n{auto_line}"
+                    )
                 }
-                _ => format!("set -gx PATH {joined}\nset -e PHPUP_ACTIVE\n"),
+                _ => format!("set -gx PATH {joined}\nset -e PHPUP_ACTIVE\n{auto_line}"),
             }
         }
     }
@@ -278,7 +307,11 @@ fish_add_path -p "$PHPUP_ROOT/current/bin" "$PHPUP_ROOT/current/sbin"
 function phpup --description 'phpup wrapper with shell PATH switching'
     switch "$argv[1]"
         case use auto off default switch
-            set -l env_file (mktemp "$TMPDIR/phpup-env.XXXXXX")
+            set -l tmpdir /tmp
+            if set -q TMPDIR; and test -n "$TMPDIR"
+                set tmpdir "$TMPDIR"
+            end
+            set -l env_file (mktemp "$tmpdir/phpup-env.XXXXXX")
             or return 1
             PHPUP_ENV_FILE="$env_file" PHPUP_SHELL=fish command phpup $argv
             set -l cmd_status $status
@@ -356,5 +389,23 @@ mod tests {
             assert!(script.contains("__phpup_auto_hook"));
             assert!(script.contains("__phpup_prompt"));
         }
+        let fish = render_init_script(&paths, ShellKind::Fish, true, true);
+        assert!(fish.contains("set -l tmpdir /tmp"));
+    }
+
+    #[test]
+    fn env_update_emits_and_clears_auto_active() {
+        let paths = PhpUpPaths::from_root("/home/u/.phpup");
+        let auto_sh = render_env_update_with_mode(&paths, ShellKind::Zsh, Some("8.4.5"), true);
+        assert!(auto_sh.contains("export PHPUP_AUTO_ACTIVE=1"));
+
+        let manual_sh = render_env_update_with_mode(&paths, ShellKind::Zsh, Some("8.4.5"), false);
+        assert!(manual_sh.contains("unset PHPUP_AUTO_ACTIVE"));
+
+        let auto_fish = render_env_update_with_mode(&paths, ShellKind::Fish, Some("8.4.5"), true);
+        assert!(auto_fish.contains("set -gx PHPUP_AUTO_ACTIVE 1"));
+
+        let manual_fish = render_env_update_with_mode(&paths, ShellKind::Fish, None, false);
+        assert!(manual_fish.contains("set -e PHPUP_AUTO_ACTIVE"));
     }
 }

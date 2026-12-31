@@ -202,12 +202,14 @@ pub fn run_doctor(paths: &PhpUpPaths, cfg: &GlobalConfig, version: Option<&str>)
                         .pkg_config
                         .iter()
                         .any(|pc| probe.pkg_config_exists(pc, &extra_pc_paths))
+                    || dep.headers.iter().any(|h| probe.header_exists(h))
             } else {
-                dep.pkg_config.is_empty()
+                (dep.pkg_config.is_empty() && dep.headers.is_empty())
                     || dep
                         .pkg_config
                         .iter()
                         .any(|pc| probe.pkg_config_exists(pc, &extra_pc_paths))
+                    || dep.headers.iter().any(|h| probe.header_exists(h))
             };
             if !ok {
                 all_ok = false;

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{GlobalConfig, SourceInfo};
 use crate::paths::PhpUpPaths;
 use crate::semver::{Constraint, PhpVersion};
+use crate::ui;
 
 pub const MIN_SUPPORTED_PHP: PhpVersion = PhpVersion::new(7, 4, 0);
 
@@ -260,7 +261,9 @@ pub fn load_or_fetch_releases(
     }
 
     let client = http_client()?;
-    match fetch_remote_releases(&client) {
+    match ui::with_spinner("Fetching release list from php.net", || {
+        fetch_remote_releases(&client)
+    }) {
         Ok(fresh) => {
             let _ = fresh.save(paths);
             Ok(fresh)
@@ -334,8 +337,16 @@ pub fn resolve_install_spec(
         } else {
             format!("{owner}-{sanitized_ref}")
         };
-        let version =
-            PhpVersion::from_str(&sanitized_ref).unwrap_or_else(|_| PhpVersion::new(8, 5, 0));
+        let version = PhpVersion::from_str(&sanitized_ref).unwrap_or_else(|_| {
+            if sanitized_ref.eq_ignore_ascii_case("master")
+                || sanitized_ref.eq_ignore_ascii_case("main")
+            {
+                PhpVersion::new(9, 0, 0)
+            } else {
+                PhpVersion::from_str(sanitized_ref.trim_start_matches("PHP-"))
+                    .unwrap_or_else(|_| PhpVersion::new(8, 5, 0))
+            }
+        });
         let filename = format!("php-{default_name}.tar.gz");
         return Ok(ResolvedSpec {
             version,
@@ -499,7 +510,13 @@ pub fn download_file(
         ProgressBar::hidden()
     };
 
-    let part_path = dest.with_extension("part");
+    let part_path = dest.with_file_name(format!(
+        "{}.part.{}",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download"),
+        std::process::id()
+    ));
     let mut out = File::create(&part_path)
         .with_context(|| format!("Failed to create {}", part_path.display()))?;
     let mut hasher = Sha256::new();
@@ -550,12 +567,6 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
-}
-
-pub fn write_all_bytes(path: &Path, reader: &mut impl Read) -> Result<()> {
-    let mut file = File::create(path)?;
-    io::copy(reader, &mut file)?;
-    Ok(())
 }
 
 #[cfg(test)]

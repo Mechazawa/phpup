@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
+use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
@@ -15,6 +16,7 @@ use crate::ini;
 use crate::paths::PhpUpPaths;
 use crate::platform::PlatformProbe;
 use crate::releases::{self, ResolvedSpec};
+use crate::ui::{self, ProgressMode};
 use crate::variants::{self, normalize_variant_name};
 
 #[derive(Debug, Clone)]
@@ -122,14 +124,37 @@ pub fn prepare_build_plan(
     cfg: &GlobalConfig,
     opts: &InstallOptions,
 ) -> Result<BuildPlan> {
-    let spec_str = opts.spec.as_deref().ok_or_else(|| {
-        anyhow!("Please specify a PHP version to install (e.g. `phpup install 8.4`)")
-    })?;
-
     let (profile_name, base) =
         resolve_base_profile(paths, cfg, opts.profile.as_deref(), opts.from.as_deref())?;
 
-    let resolved = releases::resolve_install_spec(spec_str, paths, cfg, opts.refresh)?;
+    let inferred_spec = match (&opts.spec, &opts.from) {
+        (Some(s), _) => s.clone(),
+        (None, Some(from)) => {
+            let from_path = Path::new(from);
+            if from_path.is_file() {
+                let text = fs::read_to_string(from_path)?;
+                let manifest: InstallManifest = toml::from_str(&text).with_context(|| {
+                    format!(
+                        "Could not infer PHP version from {}; pass a version explicitly",
+                        from_path.display()
+                    )
+                })?;
+                manifest.version
+            } else {
+                let resolved_name = paths
+                    .resolve_installed_name(from)?
+                    .ok_or_else(|| anyhow!("Installed version or file '{from}' not found"))?;
+                InstallManifest::load(&paths.version_manifest(&resolved_name))?.version
+            }
+        }
+        (None, None) => {
+            return Err(anyhow!(
+                "Please specify a PHP version to install (e.g. `phpup install 8.4`)"
+            ));
+        }
+    };
+
+    let resolved = releases::resolve_install_spec(&inferred_spec, paths, cfg, opts.refresh)?;
     let install_name = opts
         .name
         .clone()
@@ -157,6 +182,17 @@ pub fn prepare_build_plan(
         .map(|v| normalize_variant_name(v))
         .collect();
 
+    let valid_names: Vec<&str> = variants::VARIANTS.iter().map(|v| v.name).collect();
+    for raw in opts.with.iter().chain(opts.without.iter()) {
+        let norm = normalize_variant_name(raw);
+        if variants::find_variant(&norm).is_none() {
+            let hint = ui::suggest_closest(&norm, &valid_names)
+                .map(|s| format!(" Did you mean '{s}'?"))
+                .unwrap_or_default();
+            return Err(anyhow!("Unknown variant '{raw}'.{hint}"));
+        }
+    }
+
     for w in &opts.with {
         let norm = normalize_variant_name(w);
         disabled.remove(&norm);
@@ -171,7 +207,7 @@ pub fn prepare_build_plan(
         enabled.remove(d);
     }
 
-    // Warn on unknown variants rather than silently dropping them.
+    // Warn on unknown variants originating from a config/profile file rather than failing hard.
     let mut unknown = Vec::new();
     for v in &enabled {
         if variants::find_variant(v).is_none() {
@@ -352,13 +388,9 @@ pub fn install_php(
         SourceInfo::Url { url } => (url.clone(), None),
     };
 
+    let total_start = Instant::now();
     let tarball_path = paths.distfiles_dir().join(&plan.resolved.filename);
     let client = releases::http_client()?;
-    eprintln!(
-        "{} Fetching {}...",
-        style("==>").cyan().bold(),
-        plan.resolved.filename
-    );
     releases::download_file(
         &client,
         &source_url,
@@ -378,40 +410,60 @@ pub fn install_php(
     }
     fs::create_dir_all(&stage_dir)?;
 
-    eprintln!(
-        "{} Extracting {}...",
-        style("==>").cyan().bold(),
-        plan.resolved.filename
-    );
-    let src_dir = extract_tarball_into(&tarball_path, &stage_dir)?;
+    let extract_label = format!("Extracting {}", plan.resolved.filename);
+    let src_dir = ui::with_spinner(&extract_label, || {
+        extract_tarball_into(&tarball_path, &stage_dir)
+    })?;
 
-    let build_result =
-        run_compile_and_install(&plan, &src_dir, &log_path, opts.verbose, opts.force);
+    let backup_dir = paths.tmp_dir().join(format!(
+        "backup-{}-{}",
+        plan.install_name,
+        std::process::id()
+    ));
+    let had_backup = match run_compile_and_install(
+        &plan,
+        &src_dir,
+        &log_path,
+        opts.verbose,
+        opts.force,
+        &backup_dir,
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            if !opts.keep_source {
+                let _ = fs::remove_dir_all(&stage_dir);
+            }
+            return Err(err.context(format!(
+                "Build failed; inspect full log at {}",
+                log_path.display()
+            )));
+        }
+    };
 
-    if let Err(err) = build_result {
-        // Clean up any partial install prefix so broken installations never linger.
+    // Seed config files (php.ini, conf.d/99-phpup-user.ini, php-fpm.conf).
+    if let Err(err) = seed_ini_and_fpm_configs(paths, &plan, &src_dir)
+        .and_then(|()| smoke_test_php(&plan.prefix, &plan.sapis))
+    {
         if plan.prefix.exists() {
             let _ = fs::remove_dir_all(&plan.prefix);
         }
+        if had_backup && backup_dir.exists() {
+            let _ = fs::rename(&backup_dir, &plan.prefix);
+            eprintln!(
+                "{} Restored previous PHP installation '{}'",
+                style("note:").yellow().bold(),
+                plan.install_name
+            );
+        }
         if !opts.keep_source {
             let _ = fs::remove_dir_all(&stage_dir);
         }
-        return Err(err.context(format!(
-            "Build failed; inspect full log at {}",
-            log_path.display()
-        )));
+        return Err(err);
     }
 
-    // Seed config files (php.ini, conf.d/99-phpup-user.ini, php-fpm.conf).
-    seed_ini_and_fpm_configs(paths, &plan, &src_dir)?;
-
-    // Smoke test installed binary before declaring success.
-    smoke_test_php(&plan.prefix, &plan.sapis).inspect_err(|_| {
-        let _ = fs::remove_dir_all(&plan.prefix);
-        if !opts.keep_source {
-            let _ = fs::remove_dir_all(&stage_dir);
-        }
-    })?;
+    if had_backup && backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
 
     // Write initial manifest before installing external extensions so `ext::install_extension` can update it.
     let manifest = manifest_from_plan(&plan, Vec::new());
@@ -419,7 +471,6 @@ pub fn install_php(
 
     // Cleanup build staging directory and tarball automatically on success.
     if !opts.keep_source && cfg.auto_clean {
-        eprintln!("{} Cleaning build directory...", style("==>").cyan().bold());
         let _ = fs::remove_dir_all(&stage_dir);
     } else if opts.keep_source {
         eprintln!("  Kept source tree at {}", src_dir.display());
@@ -430,11 +481,6 @@ pub fn install_php(
 
     // Install requested external extensions against the freshly installed phpize/php-config.
     for ext_spec in &plan.extensions {
-        eprintln!(
-            "{} Installing extension {}...",
-            style("==>").cyan().bold(),
-            ext_spec
-        );
         ext::install_extension(
             paths,
             cfg,
@@ -450,12 +496,19 @@ pub fn install_php(
 
     let final_manifest = InstallManifest::load(&paths.version_manifest(&plan.install_name))?;
     eprintln!(
-        "{} Installed PHP {} as {}",
+        "{} Installed PHP {} as {} ({})",
         style("✓").green().bold(),
         final_manifest.version,
-        style(&final_manifest.name).bold()
+        style(&final_manifest.name).bold(),
+        ui::format_duration(total_start.elapsed())
     );
     eprintln!("  Log: {}", log_path.display());
+    if paths.default_version().ok().flatten().is_none() {
+        eprintln!(
+            "  Next: run `phpup default {}` or `phpup use {}`",
+            final_manifest.name, final_manifest.name
+        );
+    }
 
     Ok(final_manifest)
 }
@@ -487,26 +540,19 @@ fn run_compile_and_install(
     log_path: &Path,
     verbose: bool,
     force: bool,
-) -> Result<()> {
-    if force && plan.prefix.exists() {
-        fs::remove_dir_all(&plan.prefix)
-            .with_context(|| format!("Failed to remove existing {}", plan.prefix.display()))?;
-    }
-
+    backup_dir: &Path,
+) -> Result<bool> {
     // Generate ./configure when building from a GitHub branch/tag archive.
     if !src_dir.join("configure").is_file() {
-        eprintln!(
-            "{} Running ./buildconf --force...",
-            style("==>").cyan().bold()
-        );
-        run_logged_cmd(
+        ui::run_command_with_progress(
             Command::new("./buildconf")
                 .arg("--force")
                 .current_dir(src_dir),
             &plan.env,
             log_path,
             verbose,
-            "buildconf",
+            "Generating configure (buildconf)",
+            ProgressMode::Spinner,
         )?;
     }
 
@@ -536,19 +582,15 @@ fn run_compile_and_install(
         }
     }
 
-    eprintln!(
-        "{} Configuring PHP {}...",
-        style("==>").cyan().bold(),
-        plan.resolved.version
-    );
     let mut configure_cmd = Command::new("./configure");
     configure_cmd.args(&configure_args).current_dir(src_dir);
-    run_logged_cmd(
+    ui::run_command_with_progress(
         &mut configure_cmd,
         &plan.env,
         log_path,
         verbose,
-        "configure",
+        &format!("Configuring PHP {}", plan.resolved.version),
+        ProgressMode::Configure,
     )?;
 
     let make_bin = if which::which("gmake").is_ok() {
@@ -556,32 +598,62 @@ fn run_compile_and_install(
     } else {
         "make"
     };
-    eprintln!(
-        "{} Compiling with {} jobs (log: {})...",
-        style("==>").cyan().bold(),
-        plan.jobs,
-        log_path.display()
-    );
+    let total_targets = ui::estimate_make_targets(src_dir);
     let mut make_cmd = Command::new(make_bin);
     make_cmd
         .arg(format!("-j{}", plan.jobs))
         .current_dir(src_dir);
-    run_logged_cmd(&mut make_cmd, &plan.env, log_path, verbose, "make")?;
+    ui::run_command_with_progress(
+        &mut make_cmd,
+        &plan.env,
+        log_path,
+        verbose,
+        &format!(
+            "Compiling PHP {} ({} jobs)",
+            plan.resolved.version, plan.jobs
+        ),
+        ProgressMode::Make { total_targets },
+    )?;
 
-    eprintln!(
-        "{} Installing to {}...",
-        style("==>").cyan().bold(),
-        plan.prefix.display()
-    );
+    // Atomic swap for `--force` rebuilds: only move the existing install aside AFTER compile succeeds.
+    let had_backup = if force && plan.prefix.exists() {
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(backup_dir);
+        }
+        fs::rename(&plan.prefix, backup_dir).with_context(|| {
+            format!(
+                "Failed to back up existing {} before reinstall",
+                plan.prefix.display()
+            )
+        })?;
+        true
+    } else {
+        false
+    };
+
     let mut install_cmd = Command::new(make_bin);
     install_cmd.arg("install").current_dir(src_dir);
-    run_logged_cmd(
+    if let Err(err) = ui::run_command_with_progress(
         &mut install_cmd,
         &plan.env,
         log_path,
         verbose,
-        "make install",
-    )?;
+        &format!("Installing PHP {}", plan.install_name),
+        ProgressMode::MakeInstall,
+    ) {
+        if plan.prefix.exists() {
+            let _ = fs::remove_dir_all(&plan.prefix);
+        }
+        if had_backup && backup_dir.exists() {
+            let _ = fs::rename(backup_dir, &plan.prefix);
+            eprintln!(
+                "{} Restored previous PHP installation '{}'",
+                style("note:").yellow().bold(),
+                plan.install_name
+            );
+        }
+        return Err(err);
+    }
 
     // macOS quirk: some PHP builds emit bin/php.dSYM instead of bin/php.
     let php_bin = plan.prefix.join("bin").join("php");
@@ -590,7 +662,7 @@ fn run_compile_and_install(
         fs::rename(&php_dsym, &php_bin)?;
     }
 
-    Ok(())
+    Ok(had_backup)
 }
 
 fn seed_ini_and_fpm_configs(paths: &PhpUpPaths, plan: &BuildPlan, src_dir: &Path) -> Result<()> {
@@ -620,7 +692,12 @@ fn seed_ini_and_fpm_configs(paths: &PhpUpPaths, plan: &BuildPlan, src_dir: &Path
     // Seed FPM config patched to listen on a per-version Unix socket.
     if plan.sapis.iter().any(|s| s == "fpm") {
         let run_dir = paths.version_run_dir(&plan.install_name);
+        let log_dir = paths
+            .version_dir(&plan.install_name)
+            .join("var")
+            .join("log");
         fs::create_dir_all(&run_dir)?;
+        fs::create_dir_all(&log_dir)?;
 
         let fpm_default = etc_dir.join("php-fpm.conf.default");
         let fpm_conf = paths.version_fpm_conf(&plan.install_name);
@@ -712,58 +789,6 @@ pub fn extract_tarball_into(tarball: &Path, dest: &Path) -> Result<PathBuf> {
     }
 }
 
-pub fn run_logged_cmd(
-    cmd: &mut Command,
-    extra_env: &BTreeMap<String, String>,
-    log_path: &Path,
-    verbose: bool,
-    step_name: &str,
-) -> Result<()> {
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-
-    if verbose {
-        let status = cmd
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .with_context(|| format!("Failed to execute {step_name}"))?;
-        if !status.success() {
-            return Err(anyhow!("{step_name} exited with status {status}"));
-        }
-        return Ok(());
-    }
-
-    let log_out = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .with_context(|| format!("Failed to open log {}", log_path.display()))?;
-    let log_err = log_out.try_clone()?;
-
-    let status = cmd
-        .stdout(Stdio::from(log_out))
-        .stderr(Stdio::from(log_err))
-        .status()
-        .with_context(|| format!("Failed to execute {step_name}"))?;
-
-    if !status.success() {
-        if let Ok(tail) = read_log_tail(log_path, 25) {
-            eprintln!("--- last lines of {} ---\n{tail}", log_path.display());
-        }
-        return Err(anyhow!("{step_name} exited with status {status}"));
-    }
-    Ok(())
-}
-
-fn read_log_tail(path: &Path, lines: usize) -> Result<String> {
-    let text = fs::read_to_string(path)?;
-    let all: Vec<&str> = text.lines().collect();
-    let start = all.len().saturating_sub(lines);
-    Ok(all[start..].join("\n"))
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct UpgradeOptions {
     pub target: Option<String>,
@@ -824,21 +849,52 @@ pub fn upgrade_versions(
         };
 
         if next.version <= current_ver {
-            println!("{name}: already up to date ({current_ver}).");
+            let minor_hint = if !opts.allow_minor {
+                cache
+                    .sorted_releases()
+                    .into_iter()
+                    .find(|r| {
+                        r.version.major == current_ver.major
+                            && r.version.minor > current_ver.minor
+                            && !r.version.is_prerelease()
+                    })
+                    .map(|r| {
+                        format!(
+                            " ({}.{} available with --minor)",
+                            r.version.major, r.version.minor
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            println!("{name}: already up to date ({current_ver}){minor_hint}.");
             continue;
         }
 
+        let is_custom_name = manifest.name != manifest.version;
+        let new_name = if is_custom_name {
+            manifest.name.clone()
+        } else {
+            next.version.to_string()
+        };
+
         println!(
-            "{} Upgrading {name} ({current_ver} -> {})",
+            "{} Upgrading {name} ({current_ver} -> {}){}",
             style("==>").cyan().bold(),
-            next.version
+            next.version,
+            if is_custom_name {
+                format!(" [keeping name '{new_name}']")
+            } else {
+                String::new()
+            }
         );
 
         let install_opts = InstallOptions {
             spec: Some(next.version.to_string()),
             profile: None,
             from: Some(name.clone()),
-            name: Some(next.version.to_string()),
+            name: Some(new_name.clone()),
             with: Vec::new(),
             without: Vec::new(),
             exts: Vec::new(),
@@ -847,7 +903,7 @@ pub fn upgrade_versions(
             jobs: None,
             keep_source: false,
             dry_run: opts.dry_run,
-            force: false,
+            force: is_custom_name,
             verbose: opts.verbose,
             refresh: false,
             extra_configure_args: Vec::new(),
@@ -855,12 +911,12 @@ pub fn upgrade_versions(
 
         install_php(paths, cfg, &install_opts)?;
 
-        if !opts.dry_run {
+        if !opts.dry_run && new_name != name {
             // Update default pointer if upgrading the global default version.
             if paths.default_version()?.as_deref() == Some(name.as_str()) {
-                crate::shell::set_default_version(paths, &next.version.to_string())?;
+                crate::shell::set_default_version(paths, &new_name)?;
             }
-            if !opts.keep_old && name != next.version.to_string() {
+            if !opts.keep_old {
                 let old_dir = paths.version_dir(&name);
                 if old_dir.is_dir() {
                     fs::remove_dir_all(&old_dir)?;

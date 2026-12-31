@@ -171,7 +171,7 @@ pub enum Commands {
         /// PHP version name, prefix, or `auto`
         version: Option<String>,
         /// Run the command against every installed PHP version
-        #[arg(long)]
+        #[arg(long, conflicts_with = "version")]
         all: bool,
         /// Command and arguments to execute after `--`
         #[arg(last = true, required = true)]
@@ -653,7 +653,7 @@ pub fn run() -> Result<()> {
                     let det = auto::detect_project(&cwd, true)?
                         .ok_or_else(|| anyhow!("No project PHP constraint found for `auto`"))?;
                     let installed = paths.list_installed_versions()?;
-                    auto::pick_best_installed(&installed, &det.constraints)
+                    auto::pick_best_installed(&paths, &installed, &det)
                         .map(|m| m.name.clone())
                         .ok_or_else(|| anyhow!("No installed PHP matches project constraints"))?
                 } else {
@@ -692,12 +692,22 @@ pub fn run() -> Result<()> {
                     "No PHP versions installed. Run `phpup install <version>` to get started."
                 );
             } else {
+                let any_active = active
+                    .as_deref()
+                    .is_some_and(|a| installed.iter().any(|v| v.name == a));
+                if !any_active {
+                    println!("* (system)");
+                }
                 for v in &installed {
                     let is_active = active.as_deref() == Some(v.name.as_str());
                     let is_default = default_v.as_deref() == Some(v.name.as_str());
                     let marker = if is_active { "*" } else { " " };
-                    let suffix = if is_default { " (default)" } else { "" };
-                    println!("{marker} {}{suffix}", v.name);
+                    let ver_note = match &v.version {
+                        Some(ver) if ver.to_string() != v.name => format!(" ({ver})"),
+                        _ => String::new(),
+                    };
+                    let suffix = if is_default { " [default]" } else { "" };
+                    println!("{marker} {:<16}{}{suffix}", v.name, ver_note);
                     if verbose {
                         println!("    prefix: {}", v.prefix.display());
                         let mp = paths.version_manifest(&v.name);
@@ -720,26 +730,43 @@ pub fn run() -> Result<()> {
             refresh,
         } => {
             let cache = releases::load_or_fetch_releases(&paths, &cfg, refresh)?;
+            let installed_versions: std::collections::BTreeSet<String> = paths
+                .list_installed_versions()?
+                .into_iter()
+                .filter_map(|v| v.version.map(|pv| pv.to_string()))
+                .collect();
             let mut by_minor: std::collections::BTreeMap<(u32, u32), Vec<String>> =
                 std::collections::BTreeMap::new();
             for r in cache.sorted_releases() {
                 let minor_str = r.version.minor_series();
+                let ver_str = r.version.to_string();
                 if let Some(ref f) = filter {
                     let f_clean = f.trim().trim_start_matches("php-");
-                    if !r.version.to_string().starts_with(f_clean)
-                        && !minor_str.starts_with(f_clean)
-                    {
+                    if !ver_str.starts_with(f_clean) && !minor_str.starts_with(f_clean) {
                         continue;
                     }
                 }
+                let label = if installed_versions.contains(&ver_str) {
+                    format!("{ver_str} [installed]")
+                } else {
+                    ver_str
+                };
                 by_minor
                     .entry((r.version.major, r.version.minor))
                     .or_default()
-                    .push(r.version.to_string());
+                    .push(label);
             }
             if by_minor.is_empty() {
                 println!("No matching PHP releases found (>= 7.4).");
             } else {
+                println!(
+                    "{}",
+                    style(format!(
+                        "Release cache updated: {} UTC",
+                        cache.fetched_at.format("%Y-%m-%d %H:%M")
+                    ))
+                    .dim()
+                );
                 for ((maj, min), mut vers) in by_minor.into_iter().rev() {
                     let total = vers.len();
                     if !all && total > 8 {
@@ -1080,10 +1107,14 @@ fn run_with_version(
         shell::rewrite_path(paths.root(), &existing, Some(version_name))
     };
 
-    let status = ProcCommand::new(prog)
-        .args(args)
-        .env("PATH", new_path)
-        .env("PHPUP_ACTIVE", version_name)
+    let mut cmd = ProcCommand::new(prog);
+    cmd.args(args).env("PATH", new_path);
+    if version_name == "system" {
+        cmd.env_remove("PHPUP_ACTIVE");
+    } else {
+        cmd.env("PHPUP_ACTIVE", version_name);
+    }
+    let status = cmd
         .status()
         .with_context(|| format!("Failed to execute '{prog}'"))?;
     Ok(status.code().unwrap_or(1))

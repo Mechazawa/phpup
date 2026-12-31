@@ -37,6 +37,7 @@ pub struct ProjectDetection {
     pub constraints: ConstraintSet,
     pub platform_override: Option<(String, PhpVersion)>,
     pub required_variants: BTreeSet<String>,
+    pub required_php_modules: BTreeSet<String>,
     pub required_external_exts: BTreeSet<String>,
     pub profile_hint: Option<String>,
     pub project_config: Option<ProjectConfig>,
@@ -158,12 +159,20 @@ fn inspect_directory(dir: &Path, include_dev: bool) -> Result<Option<ProjectDete
             }
         }
     }
+    if constraints.is_empty() {
+        if let Some((ref src, ref pv)) = platform_override {
+            if let Ok(c) = Constraint::parse(&format!("{}.*", pv.minor_series())) {
+                constraints.push(src.clone(), c);
+            }
+        }
+    }
 
     if detected_files.is_empty() {
         return Ok(None);
     }
 
     let mut required_variants = BTreeSet::new();
+    let mut required_php_modules = BTreeSet::new();
     let mut required_external_exts = BTreeSet::new();
     let ref_ver = platform_override.as_ref().map(|(_, v)| v);
 
@@ -177,6 +186,7 @@ fn inspect_directory(dir: &Path, include_dev: bool) -> Result<Option<ProjectDete
             ComposerExtKind::AlwaysBuiltin => {}
             ComposerExtKind::BuiltinVariant(v) => {
                 required_variants.insert(v.to_owned());
+                required_php_modules.insert(ext_name.to_ascii_lowercase());
             }
             ComposerExtKind::ExternalExtension(e) => {
                 required_external_exts.insert(e);
@@ -190,6 +200,7 @@ fn inspect_directory(dir: &Path, include_dev: bool) -> Result<Option<ProjectDete
         constraints,
         platform_override,
         required_variants,
+        required_php_modules,
         required_external_exts,
         profile_hint,
         project_config,
@@ -232,35 +243,52 @@ fn parse_tool_versions_php(path: &Path) -> Option<String> {
 }
 
 pub fn pick_best_installed<'a>(
+    paths: &PhpUpPaths,
     installed: &'a [InstalledVersion],
-    constraints: &ConstraintSet,
+    detection: &ProjectDetection,
 ) -> Option<&'a InstalledVersion> {
-    installed.iter().find(|entry| {
-        let Some(ref v) = entry.version else {
-            return false;
-        };
-        constraints.matches(v)
-    })
+    let compatible: Vec<&'a InstalledVersion> = installed
+        .iter()
+        .filter(|entry| {
+            entry
+                .version
+                .as_ref()
+                .is_some_and(|v| detection.constraints.matches(v))
+        })
+        .collect();
+    if compatible.is_empty() {
+        return None;
+    }
+
+    // Prefer the newest compatible installed version that already has all required extensions loaded.
+    if let Some(complete) = compatible.iter().copied().find(|entry| {
+        let (mb, me) = find_missing_extensions(paths, &entry.name, detection);
+        mb.is_empty() && me.is_empty()
+    }) {
+        return Some(complete);
+    }
+
+    Some(compatible[0])
 }
 
+/// Returns `(missing_bundled_modules, missing_external_exts)` using real PHP module names
+/// (e.g. `pdo_mysql`, `pdo_pgsql`, `intl`) so `ext::install_extension` can extract `ext/<name>`.
 pub fn find_missing_extensions(
     paths: &PhpUpPaths,
     version_name: &str,
     detection: &ProjectDetection,
 ) -> (Vec<String>, Vec<String>) {
     let loaded = ext::list_loaded_modules(paths, version_name).unwrap_or_default();
-    let mut missing_variants = Vec::new();
+    let mut missing_bundled = Vec::new();
     let mut missing_external = Vec::new();
 
-    for v in &detection.required_variants {
-        let present = match v.as_str() {
-            "mysql" => loaded.contains("mysqli") || loaded.contains("pdo_mysql"),
-            "pgsql" => loaded.contains("pgsql") || loaded.contains("pdo_pgsql"),
-            "sqlite" => loaded.contains("sqlite3") || loaded.contains("pdo_sqlite"),
-            other => loaded.contains(&other.to_ascii_lowercase()),
+    for m in &detection.required_php_modules {
+        let needle = match m.as_str() {
+            "opcache" | "zend-opcache" => "zend opcache",
+            other => other,
         };
-        if !present {
-            missing_variants.push(v.clone());
+        if !loaded.contains(needle) && !loaded.contains(m) {
+            missing_bundled.push(m.clone());
         }
     }
 
@@ -279,7 +307,7 @@ pub fn find_missing_extensions(
         }
     }
 
-    (missing_variants, missing_external)
+    (missing_bundled, missing_external)
 }
 
 pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> Result<()> {
@@ -290,6 +318,12 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
 
     let detection = detect_project(&start, !opts.no_dev)?;
     let Some(det) = detection else {
+        // When leaving a project directory via the shell `cd` hook, revert if phpup auto switched it.
+        if opts.quiet && std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1") {
+            let fallback = paths.default_version()?;
+            shell::write_env_file_if_requested_with_mode(paths, fallback.as_deref(), false)?;
+            return Ok(());
+        }
         if !opts.quiet && !opts.print_only {
             println!(
                 "No project PHP constraint found walking up from {}.",
@@ -300,7 +334,7 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
     };
 
     let installed = paths.list_installed_versions()?;
-    let local_match = pick_best_installed(&installed, &det.constraints);
+    let local_match = pick_best_installed(paths, &installed, &det);
 
     // If `--print` is requested and `--install` is false, stay fast and offline.
     if opts.print_only && !opts.install {
@@ -316,7 +350,7 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
     // Quiet mode (used by the shell `cd` hook) never makes network calls or installs anything.
     if opts.quiet && !opts.install {
         if let Some(m) = local_match {
-            shell::write_env_file_if_requested(paths, Some(&m.name))?;
+            shell::write_env_file_if_requested_with_mode(paths, Some(&m.name), true)?;
         }
         return Ok(());
     }
@@ -393,10 +427,10 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
         ));
     };
 
-    let (missing_variants, missing_external) = find_missing_extensions(paths, &name, &det);
+    let (missing_bundled, missing_external) = find_missing_extensions(paths, &name, &det);
 
-    if opts.install && (!missing_variants.is_empty() || !missing_external.is_empty()) {
-        for ext_name in missing_variants.iter().chain(missing_external.iter()) {
+    if opts.install && (!missing_bundled.is_empty() || !missing_external.is_empty()) {
+        for ext_name in missing_bundled.iter().chain(missing_external.iter()) {
             eprintln!(
                 "{} Installing missing required extension '{}' on PHP {}...",
                 style("==>").cyan().bold(),
@@ -421,7 +455,7 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
         return Ok(());
     }
 
-    let env_written = shell::write_env_file_if_requested(paths, Some(&name))?;
+    let env_written = shell::write_env_file_if_requested_with_mode(paths, Some(&name), false)?;
     if !opts.quiet {
         println!(
             "{} Using PHP {} (from {})",
@@ -429,8 +463,8 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
             style(&name).cyan(),
             det.detected_files.join(", ")
         );
-        if !opts.install && (!missing_variants.is_empty() || !missing_external.is_empty()) {
-            let mut all_missing = missing_variants;
+        if !opts.install && (!missing_bundled.is_empty() || !missing_external.is_empty()) {
+            let mut all_missing = missing_bundled;
             all_missing.extend(missing_external);
             eprintln!(
                 "{} Missing required extensions on {name}: {} (run `phpup auto --install`)",
@@ -572,5 +606,62 @@ mod tests {
         let tv = tmp.path().join(".tool-versions");
         fs::write(&tv, "nodejs 22.0.0\nphp 8.3.12\n").unwrap();
         assert_eq!(parse_tool_versions_php(&tv).as_deref(), Some("8.3.12"));
+    }
+
+    #[test]
+    fn exact_missing_module_and_extension_preferring_selection() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new().unwrap();
+        let proj = TempDir::new().unwrap();
+        let paths = PhpUpPaths::from_root(root.path());
+
+        let make_mock = |name: &str, mods: &[&str]| {
+            let bin = paths.version_bin_dir(name);
+            fs::create_dir_all(&bin).unwrap();
+            let php = bin.join("php");
+            fs::write(
+                &php,
+                format!(
+                    "#!/bin/sh\nprintf '[PHP Modules]\\n{}\\n'\n",
+                    mods.join("\\n")
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&php).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&php, perms).unwrap();
+        };
+
+        // 8.4.5 has mysqli but NOT pdo_mysql; 8.3.12 has pdo_mysql!
+        make_mock("8.4.5", &["Core", "mysqli"]);
+        make_mock("8.3.12", &["Core", "mysqli", "pdo_mysql"]);
+
+        fs::write(
+            proj.path().join("composer.json"),
+            r#"{"require": {"php": "^8.2", "ext-pdo_mysql": "*"}}"#,
+        )
+        .unwrap();
+
+        let det = detect_project(proj.path(), true).unwrap().unwrap();
+        let (mb_84, _) = find_missing_extensions(&paths, "8.4.5", &det);
+        assert_eq!(mb_84, vec!["pdo_mysql".to_owned()]);
+
+        let installed = paths.list_installed_versions().unwrap();
+        let best = pick_best_installed(&paths, &installed, &det).unwrap();
+        assert_eq!(best.name, "8.3.12");
+    }
+
+    #[test]
+    fn platform_override_acts_as_fallback_constraint() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("composer.json"),
+            r#"{"config": {"platform": {"php": "8.2.15"}}}"#,
+        )
+        .unwrap();
+        let det = detect_project(tmp.path(), true).unwrap().unwrap();
+        assert!(det.constraints.matches(&PhpVersion::new(8, 2, 20)));
+        assert!(!det.constraints.matches(&PhpVersion::new(8, 4, 0)));
     }
 }

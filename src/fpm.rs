@@ -1,5 +1,7 @@
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use console::style;
@@ -27,6 +29,8 @@ fn read_pid(paths: &PhpUpPaths, version_name: &str) -> Option<u32> {
 fn is_pid_running(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
 }
@@ -40,9 +44,18 @@ pub fn start(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
         }
     }
 
-    let run_dir = paths.version_run_dir(version_name);
-    fs::create_dir_all(&run_dir)?;
     let conf = paths.version_fpm_conf(version_name);
+    if !conf.is_file() {
+        return Err(anyhow!(
+            "php-fpm config not found at {}. Run `phpup fpm config {version_name}` or reinstall with `--sapi cli,fpm`.",
+            conf.display()
+        ));
+    }
+
+    let run_dir = paths.version_run_dir(version_name);
+    let log_dir = paths.version_dir(version_name).join("var").join("log");
+    fs::create_dir_all(&run_dir)?;
+    fs::create_dir_all(&log_dir)?;
     let pid_file = paths.version_fpm_pid(version_name);
 
     let mut cmd = Command::new(&fpm_bin);
@@ -72,6 +85,7 @@ pub fn start(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
 
 pub fn stop(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
     let Some(pid) = read_pid(paths, version_name) else {
+        let _ = fs::remove_file(paths.version_fpm_sock(version_name));
         println!("php-fpm ({version_name}) is not running.");
         return Ok(());
     };
@@ -83,11 +97,22 @@ pub fn stop(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
         if !status.success() {
             return Err(anyhow!("Failed to stop php-fpm pid {pid}"));
         }
+        // Wait up to 5s for the process to exit cleanly so `restart()` never races on socket bind.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while is_pid_running(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if is_pid_running(pid) {
+            return Err(anyhow!(
+                "php-fpm ({version_name}, pid {pid}) did not exit within 5s"
+            ));
+        }
         println!("Stopped php-fpm ({version_name}, pid {pid}).");
     } else {
         println!("Removed stale PID file for php-fpm ({version_name}).");
     }
     let _ = fs::remove_file(paths.version_fpm_pid(version_name));
+    let _ = fs::remove_file(paths.version_fpm_sock(version_name));
     Ok(())
 }
 

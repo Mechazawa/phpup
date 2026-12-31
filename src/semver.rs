@@ -352,24 +352,25 @@ impl ConstraintSet {
     }
 }
 
-fn strip_stability_and_alias(clause: &str) -> &str {
-    // Strip `as <alias>`
-    let without_alias = if let Some(pos) = clause.to_ascii_lowercase().find(" as ") {
-        &clause[..pos]
+fn strip_alias(clause: &str) -> &str {
+    if let Some(pos) = clause.to_ascii_lowercase().find(" as ") {
+        clause[..pos].trim()
     } else {
-        clause
-    };
-    // Strip `@dev`, `@stable`, `@RC`, etc.
-    if let Some(pos) = without_alias.find('@') {
-        without_alias[..pos].trim()
+        clause.trim()
+    }
+}
+
+fn strip_stability(token: &str) -> &str {
+    if let Some(pos) = token.find('@') {
+        token[..pos].trim()
     } else {
-        without_alias.trim()
+        token.trim()
     }
 }
 
 fn parse_and_group(raw: &str) -> Result<AndGroup, VersionError> {
-    let cleaned = strip_stability_and_alias(raw);
-    if cleaned.is_empty() || matches!(cleaned, "*" | "x" | "X") {
+    let without_alias = strip_alias(raw);
+    if without_alias.is_empty() || matches!(without_alias, "*" | "x" | "X") {
         return Ok(AndGroup {
             comparators: Vec::new(),
             allows_prerelease: false,
@@ -377,10 +378,10 @@ fn parse_and_group(raw: &str) -> Result<AndGroup, VersionError> {
     }
 
     // Handle hyphen range: `8.1 - 8.3` or `8.1.2 - 8.3.4`
-    if let Some((left, right)) = split_hyphen_range(cleaned) {
+    if let Some((left, right)) = split_hyphen_range(without_alias) {
         let mut comps = Vec::new();
-        let (lmaj, lmin, lpat, lpre) = PhpVersion::parse_partial(left)?;
-        let (rmaj, rmin, rpat, rpre) = PhpVersion::parse_partial(right)?;
+        let (lmaj, lmin, lpat, lpre) = PhpVersion::parse_partial(strip_stability(left))?;
+        let (rmaj, rmin, rpat, rpre) = PhpVersion::parse_partial(strip_stability(right))?;
         let allows_pre = lpre.is_some() || rpre.is_some();
 
         let low = PhpVersion {
@@ -427,12 +428,13 @@ fn parse_and_group(raw: &str) -> Result<AndGroup, VersionError> {
     }
 
     // Split on comma or whitespace while keeping operators attached to the following version token.
-    let tokens = tokenize_and_clause(cleaned);
+    // Strip `@stability` per token so `>=8.1@stable <8.4` does not truncate `<8.4`.
+    let tokens = tokenize_and_clause(without_alias);
     let mut comparators = Vec::new();
     let mut allows_prerelease = false;
 
     for token in tokens {
-        let tok = strip_stability_and_alias(&token);
+        let tok = strip_stability(&token);
         if tok.is_empty() || matches!(tok, "*" | "x" | "X") {
             continue;
         }
@@ -774,6 +776,11 @@ mod tests {
         let spaced_op = c(">= 8.2 < 8.5");
         assert!(spaced_op.matches(&v("8.2.0")));
         assert!(!spaced_op.matches(&v("8.5.0")));
+
+        // Stability suffix on first token must not truncate the second comparator.
+        let stab_and = c(">=8.1@stable <8.4");
+        assert!(stab_and.matches(&v("8.2.5")));
+        assert!(!stab_and.matches(&v("8.4.0")));
     }
 
     #[test]

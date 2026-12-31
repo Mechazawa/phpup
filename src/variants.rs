@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::platform::{OsKind, PlatformProbe};
 use crate::semver::PhpVersion;
@@ -7,6 +7,7 @@ use crate::semver::PhpVersion;
 #[derive(Debug, Clone, Copy)]
 pub struct SysDep {
     pub pkg_config: &'static [&'static str],
+    pub headers: &'static [&'static str],
     pub brew: &'static [&'static str],
     pub apt: &'static [&'static str],
     pub dnf: &'static [&'static str],
@@ -30,6 +31,7 @@ pub enum ComposerExtKind {
 
 const DEP_ZLIB: SysDep = SysDep {
     pkg_config: &["zlib"],
+    headers: &["zlib.h"],
     brew: &["zlib"],
     apt: &["zlib1g-dev"],
     dnf: &["zlib-devel"],
@@ -39,6 +41,7 @@ const DEP_ZLIB: SysDep = SysDep {
 
 const DEP_OPENSSL: SysDep = SysDep {
     pkg_config: &["openssl"],
+    headers: &["openssl/opensslv.h"],
     brew: &["openssl@3"],
     apt: &["libssl-dev"],
     dnf: &["openssl-devel"],
@@ -48,6 +51,7 @@ const DEP_OPENSSL: SysDep = SysDep {
 
 const DEP_CURL: SysDep = SysDep {
     pkg_config: &["libcurl"],
+    headers: &["curl/curl.h"],
     brew: &["curl"],
     apt: &["libcurl4-openssl-dev"],
     dnf: &["libcurl-devel"],
@@ -57,6 +61,7 @@ const DEP_CURL: SysDep = SysDep {
 
 const DEP_LIBXML: SysDep = SysDep {
     pkg_config: &["libxml-2.0"],
+    headers: &["libxml2/libxml/parser.h"],
     brew: &["libxml2"],
     apt: &["libxml2-dev"],
     dnf: &["libxml2-devel"],
@@ -66,6 +71,7 @@ const DEP_LIBXML: SysDep = SysDep {
 
 const DEP_ONIGURUMA: SysDep = SysDep {
     pkg_config: &["oniguruma"],
+    headers: &["oniguruma.h"],
     brew: &["oniguruma"],
     apt: &["libonig-dev"],
     dnf: &["oniguruma-devel"],
@@ -75,6 +81,7 @@ const DEP_ONIGURUMA: SysDep = SysDep {
 
 const DEP_SQLITE: SysDep = SysDep {
     pkg_config: &["sqlite3"],
+    headers: &["sqlite3.h"],
     brew: &["sqlite"],
     apt: &["libsqlite3-dev"],
     dnf: &["sqlite-devel"],
@@ -84,6 +91,7 @@ const DEP_SQLITE: SysDep = SysDep {
 
 const DEP_ICU: SysDep = SysDep {
     pkg_config: &["icu-i18n", "icu-uc"],
+    headers: &["unicode/uvernum.h"],
     brew: &["icu4c"],
     apt: &["libicu-dev"],
     dnf: &["libicu-devel"],
@@ -93,6 +101,7 @@ const DEP_ICU: SysDep = SysDep {
 
 const DEP_ZIP: SysDep = SysDep {
     pkg_config: &["libzip"],
+    headers: &["zip.h"],
     brew: &["libzip"],
     apt: &["libzip-dev"],
     dnf: &["libzip-devel"],
@@ -102,6 +111,7 @@ const DEP_ZIP: SysDep = SysDep {
 
 const DEP_SODIUM: SysDep = SysDep {
     pkg_config: &["libsodium"],
+    headers: &["sodium.h"],
     brew: &["libsodium"],
     apt: &["libsodium-dev"],
     dnf: &["libsodium-devel"],
@@ -111,6 +121,7 @@ const DEP_SODIUM: SysDep = SysDep {
 
 const DEP_READLINE: SysDep = SysDep {
     pkg_config: &["readline"],
+    headers: &["readline/readline.h"],
     brew: &["readline"],
     apt: &["libreadline-dev"],
     dnf: &["readline-devel"],
@@ -120,6 +131,7 @@ const DEP_READLINE: SysDep = SysDep {
 
 const DEP_EDITLINE: SysDep = SysDep {
     pkg_config: &["libedit"],
+    headers: &["editline/readline.h"],
     brew: &["libedit"],
     apt: &["libedit-dev"],
     dnf: &["libedit-devel"],
@@ -129,6 +141,7 @@ const DEP_EDITLINE: SysDep = SysDep {
 
 const DEP_BZIP2: SysDep = SysDep {
     pkg_config: &["bzip2"],
+    headers: &["bzlib.h"],
     brew: &["bzip2"],
     apt: &["libbz2-dev"],
     dnf: &["bzip2-devel"],
@@ -138,6 +151,7 @@ const DEP_BZIP2: SysDep = SysDep {
 
 const DEP_PNG: SysDep = SysDep {
     pkg_config: &["libpng"],
+    headers: &["png.h"],
     brew: &["libpng"],
     apt: &["libpng-dev"],
     dnf: &["libpng-devel"],
@@ -147,7 +161,8 @@ const DEP_PNG: SysDep = SysDep {
 
 const DEP_JPEG: SysDep = SysDep {
     pkg_config: &["libjpeg"],
-    brew: &["libjpeg"],
+    headers: &["jpeglib.h"],
+    brew: &["jpeg-turbo", "libjpeg"],
     apt: &["libjpeg-dev"],
     dnf: &["libjpeg-turbo-devel"],
     pacman: &["libjpeg-turbo"],
@@ -156,6 +171,7 @@ const DEP_JPEG: SysDep = SysDep {
 
 const DEP_FREETYPE: SysDep = SysDep {
     pkg_config: &["freetype2"],
+    headers: &["freetype2/ft2build.h"],
     brew: &["freetype"],
     apt: &["libfreetype6-dev"],
     dnf: &["freetype-devel"],
@@ -165,6 +181,7 @@ const DEP_FREETYPE: SysDep = SysDep {
 
 const DEP_WEBP: SysDep = SysDep {
     pkg_config: &["libwebp"],
+    headers: &["webp/decode.h"],
     brew: &["webp"],
     apt: &["libwebp-dev"],
     dnf: &["libwebp-devel"],
@@ -174,6 +191,7 @@ const DEP_WEBP: SysDep = SysDep {
 
 const DEP_PGSQL: SysDep = SysDep {
     pkg_config: &["libpq"],
+    headers: &["libpq-fe.h", "postgresql/libpq-fe.h"],
     brew: &["libpq"],
     apt: &["libpq-dev"],
     dnf: &["libpq-devel"],
@@ -183,6 +201,7 @@ const DEP_PGSQL: SysDep = SysDep {
 
 const DEP_GMP: SysDep = SysDep {
     pkg_config: &["gmp"],
+    headers: &["gmp.h"],
     brew: &["gmp"],
     apt: &["libgmp-dev"],
     dnf: &["gmp-devel"],
@@ -192,6 +211,7 @@ const DEP_GMP: SysDep = SysDep {
 
 const DEP_LDAP: SysDep = SysDep {
     pkg_config: &["ldap"],
+    headers: &["ldap.h"],
     brew: &["openldap"],
     apt: &["libldap2-dev"],
     dnf: &["openldap-devel"],
@@ -201,6 +221,7 @@ const DEP_LDAP: SysDep = SysDep {
 
 const DEP_TIDY: SysDep = SysDep {
     pkg_config: &["tidy"],
+    headers: &["tidy.h", "tidy/tidy.h"],
     brew: &["tidy-html5"],
     apt: &["libtidy-dev"],
     dnf: &["libtidy-devel"],
@@ -210,6 +231,7 @@ const DEP_TIDY: SysDep = SysDep {
 
 const DEP_XSLT: SysDep = SysDep {
     pkg_config: &["libxslt"],
+    headers: &["libxslt/xslt.h"],
     brew: &["libxslt"],
     apt: &["libxslt1-dev"],
     dnf: &["libxslt-devel"],
@@ -219,6 +241,7 @@ const DEP_XSLT: SysDep = SysDep {
 
 const DEP_FFI: SysDep = SysDep {
     pkg_config: &["libffi"],
+    headers: &["ffi.h"],
     brew: &["libffi"],
     apt: &["libffi-dev"],
     dnf: &["libffi-devel"],
@@ -228,6 +251,7 @@ const DEP_FFI: SysDep = SysDep {
 
 const DEP_SNMP: SysDep = SysDep {
     pkg_config: &["netsnmp"],
+    headers: &["net-snmp/net-snmp-config.h"],
     brew: &["net-snmp"],
     apt: &["libsnmp-dev"],
     dnf: &["net-snmp-devel"],
@@ -237,6 +261,7 @@ const DEP_SNMP: SysDep = SysDep {
 
 const DEP_ARGON2: SysDep = SysDep {
     pkg_config: &["libargon2"],
+    headers: &["argon2.h"],
     brew: &["argon2"],
     apt: &["libargon2-dev"],
     dnf: &["libargon2-devel"],
@@ -246,7 +271,18 @@ const DEP_ARGON2: SysDep = SysDep {
 
 const DEP_ICONV: SysDep = SysDep {
     pkg_config: &[],
+    headers: &["iconv.h"],
     brew: &["libiconv"],
+    apt: &[],
+    dnf: &[],
+    pacman: &[],
+    apk: &[],
+};
+
+const DEP_GETTEXT: SysDep = SysDep {
+    pkg_config: &[],
+    headers: &["libintl.h"],
+    brew: &["gettext"],
     apt: &[],
     dnf: &[],
     pacman: &[],
@@ -332,7 +368,7 @@ pub static VARIANTS: &[VariantDef] = &[
     VariantDef {
         name: "gettext",
         description: "GNU gettext i18n",
-        deps: &[],
+        deps: &[DEP_GETTEXT],
     },
     VariantDef {
         name: "gmp",
@@ -672,9 +708,26 @@ pub fn build_configure_args(
         ),
         "--disable-all".to_owned(),
         "--disable-cgi".to_owned(),
-        "--disable-phpdbg".to_owned(),
         "--enable-short-tags".to_owned(),
     ];
+
+    if !enabled.contains("phpdbg") || disabled.contains("phpdbg") {
+        args.push("--disable-phpdbg".to_owned());
+    }
+
+    let extra_pc_paths: Vec<PathBuf> = probe
+        .brew_prefix
+        .iter()
+        .flat_map(|root| {
+            let mut paths = vec![root.join("lib/pkgconfig")];
+            for f in ["webp", "libavif"] {
+                if let Some(p) = probe.brew_formula_prefix(f) {
+                    paths.push(p.join("lib/pkgconfig"));
+                }
+            }
+            paths
+        })
+        .collect();
 
     // Single-pass SAPI selection (CLI and/or FPM).
     let want_cli = sapis.iter().any(|s| s.eq_ignore_ascii_case("cli"));
@@ -686,6 +739,9 @@ pub fn build_configure_args(
     }
     if want_fpm {
         args.push("--enable-fpm".to_owned());
+        if probe.os == OsKind::Linux && probe.pkg_config_exists("libsystemd", &extra_pc_paths) {
+            args.push("--with-fpm-systemd".to_owned());
+        }
     } else {
         args.push("--disable-fpm".to_owned());
     }
@@ -747,13 +803,13 @@ pub fn build_configure_args(
                 args.push("--enable-gd".to_owned());
                 args.push("--with-jpeg".to_owned());
                 args.push("--with-freetype".to_owned());
-                if probe.pkg_config_exists("libwebp", &[])
+                if probe.pkg_config_exists("libwebp", &extra_pc_paths)
                     || probe.brew_formula_prefix("webp").is_some()
                 {
                     args.push("--with-webp".to_owned());
                 }
                 if version >= &PhpVersion::new(8, 1, 0)
-                    && (probe.pkg_config_exists("libavif", &[])
+                    && (probe.pkg_config_exists("libavif", &extra_pc_paths)
                         || probe.brew_formula_prefix("libavif").is_some())
                 {
                     args.push("--with-avif".to_owned());
@@ -1081,6 +1137,22 @@ mod tests {
         assert!(!args85.contains(&"--enable-json".to_owned()));
         assert!(!args85.contains(&"--enable-opcache".to_owned()));
         assert!(args85.contains(&"--enable-zts".to_owned()));
+
+        let mut with_phpdbg = enabled.clone();
+        with_phpdbg.insert("phpdbg".to_owned());
+        let args_dbg = build_configure_args(
+            &PhpVersion::new(8, 4, 5),
+            Path::new("/opt/php/8.4.5"),
+            &sapis,
+            &with_phpdbg,
+            &disabled,
+            &probe,
+            &[],
+        );
+        assert!(args_dbg.contains(&"--enable-phpdbg".to_owned()));
+        assert!(!args_dbg.contains(&"--disable-phpdbg".to_owned()));
+        assert!(DEP_JPEG.brew.contains(&"jpeg-turbo"));
+        assert!(!find_variant("gettext").unwrap().deps.is_empty());
     }
 
     #[test]

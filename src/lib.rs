@@ -13,4 +13,5 @@ pub mod platform;
 pub mod releases;
 pub mod semver;
 pub mod shell;
+pub mod ui;
 pub mod variants;

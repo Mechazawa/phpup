@@ -321,3 +321,56 @@ fn cli_init_completions_doctor_and_use_env_file() {
     assert!(doc_out.status.success());
     assert!(String::from_utf8_lossy(&doc_out.stdout).contains("Build tools"));
 }
+
+#[test]
+fn cli_variant_typo_suggestion_list_system_and_ext_project_hints() {
+    let root = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4-zts", "8.4.12", &["Core", "mbstring"]);
+
+    // list shows * (system) when no default/active version is set and shows real version for alias
+    let list_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_txt = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_txt.contains("* (system)"));
+    assert!(list_txt.contains("8.4-zts"));
+    assert!(list_txt.contains("(8.4.12)"));
+
+    // install --with intll fails fast with a "Did you mean 'intl'?" suggestion
+    let typo_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["install", "8.4.0RC1", "--with", "intll", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!typo_out.status.success());
+    let stderr = String::from_utf8_lossy(&typo_out.stderr);
+    assert!(stderr.contains("Unknown variant 'intll'"), "got: {stderr}");
+    assert!(stderr.contains("Did you mean 'intl'?"), "got: {stderr}");
+
+    // ext list surfaces missing extensions required by current project's composer.json
+    fs::write(
+        project.path().join("composer.json"),
+        r#"{"require": {"php": "^8.4", "ext-redis": "*", "ext-pdo_mysql": "*"}}"#,
+    )
+    .unwrap();
+    let ext_out = Command::new(phpup_bin())
+        .current_dir(project.path())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_ACTIVE", "8.4-zts")
+        .args(["ext", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        ext_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ext_out.stderr)
+    );
+    let ext_txt = String::from_utf8_lossy(&ext_out.stdout);
+    assert!(ext_txt.contains("Missing for current project:"));
+    assert!(ext_txt.contains("pdo_mysql"));
+    assert!(ext_txt.contains("redis"));
+}

@@ -10,12 +10,14 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::Deserialize;
 
-use crate::builder::{extract_tarball_into, run_logged_cmd};
+use crate::auto;
+use crate::builder::extract_tarball_into;
 use crate::config::{GlobalConfig, InstallManifest, InstalledExtension};
 use crate::paths::PhpUpPaths;
-use crate::platform::PlatformProbe;
+use crate::platform::{OsKind, PlatformProbe};
 use crate::releases;
 use crate::semver::{Constraint, PhpVersion};
+use crate::ui::{self, ProgressMode};
 use crate::variants;
 
 #[derive(Debug, Clone, Default)]
@@ -57,7 +59,7 @@ impl ExtSpec {
         if let Some(gh) = trimmed.strip_prefix("github:") {
             let (repo, reference) = match gh.split_once('@') {
                 Some((r, rf)) => (r.trim(), rf.trim()),
-                None => (gh.trim(), "main"),
+                None => (gh.trim(), "HEAD"),
             };
             return Ok(Self::Github {
                 repo: repo.to_owned(),
@@ -166,6 +168,24 @@ pub fn list_extensions(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
             }
         }
     }
+
+    // Surface missing extensions for the current project directory (offline check).
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Ok(Some(det)) = auto::detect_project(&cwd, true) {
+            let (missing_bundled, missing_external) =
+                auto::find_missing_extensions(paths, version_name, &det);
+            let mut all_missing = missing_bundled;
+            all_missing.extend(missing_external);
+            if !all_missing.is_empty() {
+                println!(
+                    "\n{} {} ({})",
+                    style("Missing for current project:").yellow().bold(),
+                    all_missing.join(", "),
+                    det.detected_files.join(", ")
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -209,7 +229,7 @@ pub fn install_extension(
     let client = releases::http_client()?;
 
     let fetched = fetch_extension_source(&client, paths, cfg, &spec, &target_php_ver, &work_dir);
-    let fetched = match fetched {
+    let mut fetched = match fetched {
         Ok(f) => f,
         Err(e) => {
             let _ = fs::remove_dir_all(&work_dir);
@@ -217,12 +237,27 @@ pub fn install_extension(
         }
     };
 
-    let ext_src_dir = find_config_m4_dir(&fetched.src_dir).ok_or_else(|| {
+    let (ext_src_dir, m4_filename) = find_config_m4_dir(&fetched.src_dir).ok_or_else(|| {
+        let _ = fs::remove_dir_all(&work_dir);
         anyhow!(
-            "Could not locate config.m4 in {}",
+            "Could not locate config.m4 (or config0..9.m4) in {}",
             fetched.src_dir.display()
         )
     })?;
+
+    // Derive true module name & zend flag from PHP_NEW_EXTENSION(...) in config*.m4.
+    if let Some(meta) = parse_config_m4_metadata(&ext_src_dir.join(&m4_filename)) {
+        fetched.ext_name = meta.ext_name;
+        if meta.is_zend {
+            fetched.zend = true;
+            fetched.priority = 90;
+        }
+    }
+
+    // Symlink configN.m4 -> config.m4 if phpize needs it.
+    if m4_filename != "config.m4" && !ext_src_dir.join("config.m4").exists() {
+        let _ = std::os::unix::fs::symlink(&m4_filename, ext_src_dir.join("config.m4"));
+    }
 
     // Build using phpize + ./configure + make + make install
     let phpize = paths.version_phpize_bin(version_name);
@@ -251,24 +286,36 @@ pub fn install_extension(
         .max(1);
 
     let compile_res = (|| -> Result<()> {
-        run_logged_cmd(
+        ui::run_command_with_progress(
             Command::new(&phpize).current_dir(&ext_src_dir),
             &env,
             &log_path,
             opts.verbose,
-            "phpize",
+            &format!("Running phpize for {}", fetched.ext_name),
+            ProgressMode::Spinner,
         )?;
 
         let mut cfg_args = vec![format!("--with-php-config={}", php_config.display())];
+        for flag in default_ext_configure_flags(&fetched.ext_name, &probe) {
+            let key = flag.split('=').next().unwrap_or(&flag);
+            if !opts
+                .configure_args
+                .iter()
+                .any(|u| u.split('=').next().unwrap_or(u) == key)
+            {
+                cfg_args.push(flag);
+            }
+        }
         cfg_args.extend(opts.configure_args.iter().cloned());
-        run_logged_cmd(
+        ui::run_command_with_progress(
             Command::new("./configure")
                 .args(&cfg_args)
                 .current_dir(&ext_src_dir),
             &env,
             &log_path,
             opts.verbose,
-            "configure",
+            &format!("Configuring extension {}", fetched.ext_name),
+            ProgressMode::Configure,
         )?;
 
         let make_bin = if which::which("gmake").is_ok() {
@@ -276,23 +323,26 @@ pub fn install_extension(
         } else {
             "make"
         };
-        run_logged_cmd(
+        let total_targets = ui::estimate_make_targets(&ext_src_dir);
+        ui::run_command_with_progress(
             Command::new(make_bin)
                 .arg(format!("-j{jobs}"))
                 .current_dir(&ext_src_dir),
             &env,
             &log_path,
             opts.verbose,
-            "make",
+            &format!("Compiling extension {}", fetched.ext_name),
+            ProgressMode::Make { total_targets },
         )?;
-        run_logged_cmd(
+        ui::run_command_with_progress(
             Command::new(make_bin)
                 .arg("install")
                 .current_dir(&ext_src_dir),
             &env,
             &log_path,
             opts.verbose,
-            "make install",
+            &format!("Installing extension {}", fetched.ext_name),
+            ProgressMode::MakeInstall,
         )?;
         Ok(())
     })();
@@ -306,6 +356,18 @@ pub fn install_extension(
         )
     })?;
 
+    // Verify shared object exists in extension_dir when php-config reports it.
+    if let Some(ext_dir) = get_extension_dir(&php_config) {
+        let so_path = ext_dir.join(format!("{}.so", fetched.ext_name));
+        if !so_path.is_file() {
+            eprintln!(
+                "{} expected shared library not found at {} (continuing)",
+                style("warning:").yellow().bold(),
+                so_path.display()
+            );
+        }
+    }
+
     // Write conf.d ini file
     let conf_d = paths.version_conf_d(version_name);
     fs::create_dir_all(&conf_d)?;
@@ -318,6 +380,18 @@ pub fn install_extension(
     };
     let ini_content = format!("{directive}={}.so\n", fetched.ext_name);
     fs::write(&ini_path, ini_content)?;
+
+    // Verify PHP actually loads the freshly enabled module.
+    if let Ok(modules) = list_loaded_modules(paths, version_name) {
+        if !modules.contains(&fetched.ext_name.to_ascii_lowercase()) {
+            eprintln!(
+                "{} extension '{}' was installed, but `php -m` does not list it yet (check {})",
+                style("warning:").yellow().bold(),
+                fetched.ext_name,
+                log_path.display()
+            );
+        }
+    }
 
     let installed = InstalledExtension {
         name: fetched.ext_name.clone(),
@@ -353,6 +427,18 @@ pub fn uninstall_extension(paths: &PhpUpPaths, version_name: &str, name: &str) -
             let fname = entry.file_name().to_string_lossy().into_owned();
             if matches_ext_ini(&fname, name) {
                 fs::remove_file(entry.path())?;
+                removed_any = true;
+            }
+        }
+    }
+
+    // Also remove the compiled shared object (<extension_dir>/<name>.so) when present.
+    let php_config = paths.version_php_config_bin(version_name);
+    if php_config.is_file() {
+        if let Some(ext_dir) = get_extension_dir(&php_config) {
+            let so_path = ext_dir.join(format!("{}.so", name.to_ascii_lowercase()));
+            if so_path.is_file() {
+                let _ = fs::remove_file(&so_path);
                 removed_any = true;
             }
         }
@@ -814,9 +900,130 @@ fn extract_zip_into(zip_path: &Path, dest: &Path) -> Result<PathBuf> {
     }
 }
 
-fn find_config_m4_dir(root: &Path) -> Option<PathBuf> {
-    if root.join("config.m4").is_file() || root.join("config0.m4").is_file() {
-        return Some(root.to_path_buf());
+fn get_extension_dir(php_config: &Path) -> Option<PathBuf> {
+    let out = Command::new(php_config)
+        .arg("--extension-dir")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+fn default_ext_configure_flags(ext_name: &str, probe: &PlatformProbe) -> Vec<String> {
+    if probe.os != OsKind::MacOs {
+        return Vec::new();
+    }
+    let mut flags = Vec::new();
+    match ext_name.to_ascii_lowercase().as_str() {
+        "imagick" => {
+            if let Some(p) = probe.brew_formula_prefix("imagemagick") {
+                flags.push(format!("--with-imagick={}", p.display()));
+            }
+        }
+        "yaml" => {
+            if let Some(p) = probe.brew_formula_prefix("libyaml") {
+                flags.push(format!("--with-yaml={}", p.display()));
+            }
+        }
+        "amqp" => {
+            if let Some(p) = probe.brew_formula_prefix("librabbitmq") {
+                flags.push(format!("--with-librabbitmq-dir={}", p.display()));
+            }
+        }
+        "bz2" => {
+            if let Some(p) = probe.brew_formula_prefix("bzip2") {
+                flags.push(format!("--with-bz2={}", p.display()));
+            }
+        }
+        "gmp" => {
+            if let Some(p) = probe.brew_formula_prefix("gmp") {
+                flags.push(format!("--with-gmp={}", p.display()));
+            }
+        }
+        "gettext" => {
+            if let Some(p) = probe.brew_formula_prefix("gettext") {
+                flags.push(format!("--with-gettext={}", p.display()));
+            }
+        }
+        "iconv" => {
+            if let Some(p) = probe.brew_formula_prefix("libiconv") {
+                flags.push(format!("--with-iconv={}", p.display()));
+            }
+        }
+        "ldap" => {
+            if let Some(p) = probe.brew_formula_prefix("openldap") {
+                flags.push(format!("--with-ldap={}", p.display()));
+            }
+        }
+        "pgsql" => {
+            if let Some(p) = probe.brew_formula_prefix("libpq") {
+                flags.push(format!("--with-pgsql={}", p.display()));
+            }
+        }
+        "pdo_pgsql" => {
+            if let Some(p) = probe.brew_formula_prefix("libpq") {
+                flags.push(format!("--with-pdo-pgsql={}", p.display()));
+            }
+        }
+        _ => {}
+    }
+    flags
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M4Metadata {
+    pub ext_name: String,
+    pub is_zend: bool,
+}
+
+pub fn parse_config_m4_metadata(m4_path: &Path) -> Option<M4Metadata> {
+    let raw = fs::read_to_string(m4_path).ok()?;
+    parse_config_m4_text(&raw)
+}
+
+pub fn parse_config_m4_text(raw: &str) -> Option<M4Metadata> {
+    // Strip `dnl` comment lines before scanning for PHP_NEW_EXTENSION(...)
+    let cleaned: String = raw
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("dnl"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let start = cleaned.find("PHP_NEW_EXTENSION(")?;
+    let rest = &cleaned[start + "PHP_NEW_EXTENSION(".len()..];
+    let end = rest.find(')')?;
+    let call_args: Vec<&str> = rest[..end].split(',').collect();
+    let raw_name = call_args
+        .first()?
+        .trim()
+        .trim_matches(['[', ']', ' ', '\t', '\n', '\r']);
+    if raw_name.is_empty()
+        || !raw_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let is_zend = call_args
+        .get(6)
+        .is_some_and(|arg| arg.to_ascii_lowercase().contains("yes"));
+    Some(M4Metadata {
+        ext_name: raw_name.to_ascii_lowercase(),
+        is_zend,
+    })
+}
+
+fn find_config_m4_dir(root: &Path) -> Option<(PathBuf, String)> {
+    if root.join("config.m4").is_file() {
+        return Some((root.to_path_buf(), "config.m4".to_owned()));
+    }
+    for i in 0..10 {
+        let name = format!("config{i}.m4");
+        if root.join(&name).is_file() {
+            return Some((root.to_path_buf(), name));
+        }
     }
     let entries = fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
@@ -902,5 +1109,42 @@ mod tests {
             extract_xml_tag(xml, "g").as_deref(),
             Some("https://pecl.php.net/get/redis-6.4.0")
         );
+    }
+
+    #[test]
+    fn parses_config_m4_extension_name_and_zend_flag() {
+        let redis_m4 =
+            "dnl comment\nPHP_NEW_EXTENSION(redis, redis.c redis_commands.c, $ext_shared)\n";
+        assert_eq!(
+            parse_config_m4_text(redis_m4),
+            Some(M4Metadata {
+                ext_name: "redis".to_owned(),
+                is_zend: false
+            })
+        );
+
+        let xdebug_m4 = "PHP_NEW_EXTENSION([xdebug], [xdebug.c], $ext_shared,, -DZEND_ENABLE_STATIC_TSRMLS_CACHE=1,, yes)\n";
+        assert_eq!(
+            parse_config_m4_text(xdebug_m4),
+            Some(M4Metadata {
+                ext_name: "xdebug".to_owned(),
+                is_zend: true
+            })
+        );
+    }
+
+    #[test]
+    fn finds_numbered_config_m4_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let nested = tmp.path().join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            nested.join("config9.m4"),
+            "PHP_NEW_EXTENSION(foo, foo.c, $ext_shared)\n",
+        )
+        .unwrap();
+        let (dir, fname) = find_config_m4_dir(tmp.path()).unwrap();
+        assert_eq!(dir, nested);
+        assert_eq!(fname, "config9.m4");
     }
 }

@@ -84,9 +84,31 @@ impl PlatformProbe {
 
     pub fn brew_formula_prefix(&self, formula: &str) -> Option<PathBuf> {
         let root = self.brew_prefix.as_ref()?;
-        let opt_path = root.join("opt").join(formula);
+        let opt_dir = root.join("opt");
+        let opt_path = opt_dir.join(formula);
         if opt_path.is_dir() {
             return Some(opt_path);
+        }
+        // Scan versioned keg-only formulas (e.g. `icu4c@77`, `icu4c@76`) when unversioned link is absent.
+        if !formula.contains('@') && opt_dir.is_dir() {
+            let prefix_pat = format!("{formula}@");
+            let mut matches: Vec<(u32, PathBuf)> = fs::read_dir(&opt_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_str()?.to_owned();
+                    let rest = name.strip_prefix(&prefix_pat)?;
+                    let ver = parse_leading_major(rest).unwrap_or(0);
+                    let path = e.path();
+                    path.is_dir().then_some((ver, path))
+                })
+                .collect();
+            matches.sort_by_key(|a| std::cmp::Reverse(a.0));
+            if let Some((_, best)) = matches.into_iter().next() {
+                return Some(best);
+            }
         }
         // Fallback: ask brew directly for non-standard/versioned formulas
         let out = Command::new("brew")
@@ -102,6 +124,22 @@ impl PlatformProbe {
         }
         let p = PathBuf::from(s);
         p.is_dir().then_some(p)
+    }
+
+    pub fn header_exists(&self, rel_header: &str) -> bool {
+        let mut include_dirs = vec![
+            PathBuf::from("/usr/include"),
+            PathBuf::from("/usr/local/include"),
+            PathBuf::from("/usr/include/x86_64-linux-gnu"),
+            PathBuf::from("/usr/include/aarch64-linux-gnu"),
+            PathBuf::from("/usr/include/arm-linux-gnueabihf"),
+        ];
+        if let Some(ref brew) = self.brew_prefix {
+            include_dirs.push(brew.join("include"));
+        }
+        include_dirs
+            .into_iter()
+            .any(|dir| dir.join(rel_header).is_file())
     }
 
     pub fn pkg_config_exists(&self, pkg: &str, extra_paths: &[PathBuf]) -> bool {
@@ -196,6 +234,7 @@ impl PlatformProbe {
                 "libzip",
                 "sqlite",
                 "gd",
+                "jpeg-turbo",
                 "libjpeg",
                 "libpng",
                 "freetype",
