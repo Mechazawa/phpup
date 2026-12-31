@@ -320,7 +320,7 @@ __phpup_prompt() {
         ShellKind::Fish => {
             let mut s = format!(
                 r#"set -gx PHPUP_ROOT '{esc_root}'
-fish_add_path -p "$PHPUP_ROOT/current/bin" "$PHPUP_ROOT/current/sbin"
+fish_add_path --path --prepend "$PHPUP_ROOT/current/bin" "$PHPUP_ROOT/current/sbin"
 
 function phpup --description 'phpup wrapper with shell PATH switching'
     switch "$argv[1]"
@@ -333,7 +333,7 @@ function phpup --description 'phpup wrapper with shell PATH switching'
             or return 1
             PHPUP_ENV_FILE="$env_file" PHPUP_SHELL=fish command phpup $argv
             set -l cmd_status $status
-            if test $cmd_status -eq 0 -a -s "$env_file"
+            if test $cmd_status -eq 0; and test -s "$env_file"
                 source "$env_file"
             end
             rm -f "$env_file"
@@ -420,6 +420,8 @@ mod tests {
         assert!(bash.contains("case \":${PATH:-}:\" in"));
         let fish = render_init_script(&paths, ShellKind::Fish, true, true);
         assert!(fish.contains("set -l tmpdir /tmp"));
+        assert!(fish.contains("fish_add_path --path --prepend"));
+        assert!(fish.contains("; and test -s"));
     }
 
     #[test]
