@@ -55,8 +55,9 @@ eval "$(phpup init zsh --auto --prompt)"
 phpup install 8.4
 phpup default 8.4
 
-# 4. Inside any project, detect and activate a compatible PHP
-phpup auto --install
+# 4. Inside any project, install and activate a compatible PHP
+phpup install
+phpup auto
 ```
 
 ## Shell Setup
@@ -88,7 +89,10 @@ phpup completions fish > ~/.config/fish/completions/phpup.fish
 ## Installing & Upgrading
 
 ```bash
+phpup install                                      # install PHP + extensions for current project
+phpup install --latest                             # prefer newest upstream match for project
 phpup install 8.4                                  # latest 8.4.x (CLI + FPM)
+phpup install 8.4 -j 4                             # limit parallel make jobs
 phpup install 8.4 --with intl,gd --without pear    # customize variants
 phpup install 8.4 --ext redis,xdebug/xdebug        # install extensions after build
 phpup install 8.4 --name 8.4-zts --with zts        # custom install name
@@ -102,9 +106,11 @@ phpup install 8.4.5 -- --enable-dtrace             # pass raw ./configure flags
 
 phpup variants                                     # list available variants
 phpup upgrade 8.4                                  # rebuild latest 8.4.x from manifest
+phpup upgrade 8.4 -j 4                             # limit parallel make jobs
 phpup upgrade --all --keep-old                     # upgrade all, keep old patches
 phpup upgrade 8.4 --minor                          # allow minor bump within 8.x
 phpup rebuild                                      # recompile active version in place
+phpup rebuild -j 4                                 # limit parallel make jobs
 phpup rebuild --broken                             # recompile only broken installs (e.g. after brew/pacman upgrade)
 phpup rebuild --all                                # recompile every installed version
 phpup uninstall 8.3.12 --keep-ini                  # remove and archive user ini
@@ -123,21 +129,22 @@ phpup auto                     # activate newest compatible installed PHP
 phpup auto --check             # show detected files, constraints, and missing exts
 phpup auto --print             # print matching version name only
 phpup auto --no-dev            # ignore require-dev / platform-dev constraints
-phpup auto --install           # install PHP if no local match + missing exts
-phpup auto --install --latest  # force newest compatible upstream release
 
 phpup exec 8.3 -- php -v       # run a command under one version
 phpup exec auto -- composer test
 phpup exec --all -- php -v     # run across every installed version
 ```
 
+`phpup auto` is offline and switch-only — if a compatible PHP version or required extension is missing, it suggests running `phpup install`.
+
 Project files checked in order: `.phpup.toml`, `.php-version`, `.tool-versions`, `composer.lock`, `composer.json`.
 
 ## Extensions
 
 ```bash
-phpup ext list [version]                     # list loaded, managed, and missing project exts
-phpup ext install redis                      # PECL latest stable
+phpup ext list [version | --php 8.3]         # list loaded, managed, and missing project exts
+phpup ext install redis                      # PECL latest stable (active PHP)
+phpup ext install redis --php 8.3            # target a specific installed PHP version
 phpup ext install xdebug@3.4.0               # PECL pinned version
 phpup ext install xdebug/xdebug              # PIE (Packagist)
 phpup ext install github:phpredis/phpredis   # GitHub (defaults to HEAD)
