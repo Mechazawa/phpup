@@ -17,6 +17,7 @@ use crate::ui;
 
 const REPO: &str = "Mechazawa/phpup";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const LONG_VERSION: &str = env!("PHPUP_LONG_VERSION");
 
 #[derive(Debug, Clone, Default)]
 pub struct SelfUpdateOptions {
@@ -213,10 +214,10 @@ pub fn run_self_update(paths: &PhpUpPaths, opts: &SelfUpdateOptions) -> Result<(
 
     if opts.check {
         if is_newer_version(CURRENT_VERSION, &tag) {
-            println!("Update available: {CURRENT_VERSION} -> {tag} (run `phpup self-update`)");
+            println!("Update available: {LONG_VERSION} -> {tag} (run `phpup self-update`)");
         } else {
             println!(
-                "{} phpup {CURRENT_VERSION} is up to date.",
+                "{} phpup {LONG_VERSION} is up to date.",
                 style("✓").green().bold()
             );
         }
@@ -225,7 +226,7 @@ pub fn run_self_update(paths: &PhpUpPaths, opts: &SelfUpdateOptions) -> Result<(
 
     if opts.version.is_none() && !opts.force && !is_newer_version(CURRENT_VERSION, &tag) {
         println!(
-            "{} phpup {CURRENT_VERSION} is already up to date.",
+            "{} phpup {LONG_VERSION} is already up to date.",
             style("✓").green().bold()
         );
         return Ok(());

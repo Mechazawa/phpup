@@ -27,7 +27,7 @@ use crate::variants;
 #[derive(Parser, Debug)]
 #[command(
     name = "phpup",
-    version,
+    version = env!("PHPUP_LONG_VERSION"),
     about = "A fast, declarative PHP version and extension manager for macOS and Linux",
     after_help = "Examples:\n  phpup doctor\n  phpup install\n  phpup install 8.4 --with intl,gd --ext redis\n  phpup auto\n  phpup upgrade 8.4\n  eval \"$(phpup init zsh --auto --prompt)\""
 )]
