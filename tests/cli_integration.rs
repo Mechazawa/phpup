@@ -691,3 +691,19 @@ enabled = true
     assert!(ok_out.status.success());
     assert!(String::from_utf8_lossy(&ok_out.stdout).contains("healthy"));
 }
+
+#[test]
+fn cli_self_update_help_and_version() {
+    let help_out = Command::new(phpup_bin())
+        .args(["self-update", "--help"])
+        .output()
+        .unwrap();
+    assert!(help_out.status.success());
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_txt.contains("--verify-attestation"), "got: {help_txt}");
+    assert!(help_txt.contains("--check"), "got: {help_txt}");
+
+    let ver_out = Command::new(phpup_bin()).arg("--version").output().unwrap();
+    assert!(ver_out.status.success());
+    assert!(String::from_utf8_lossy(&ver_out.stdout).contains("1.1.0"));
+}

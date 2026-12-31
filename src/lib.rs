@@ -11,6 +11,7 @@ pub mod ini;
 pub mod paths;
 pub mod platform;
 pub mod releases;
+pub mod self_update;
 pub mod semver;
 pub mod shell;
 pub mod ui;

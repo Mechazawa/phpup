@@ -4,11 +4,14 @@ All notable changes to `phpup` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-31
 
 ### Added
+- **`phpup self-update` (`--check`, `--version`, `--force`, `--verify-attestation`)** to update `phpup` from GitHub Releases with SHA-256 verification, optional/required `gh attestation verify` provenance checks, smoke testing, and atomic replacement.
 - **`phpup rebuild` (`[version]`, `--all`, `--broken`)** to recompile installed PHP versions in place against current system/Homebrew libraries after `brew upgrade` or `pacman -Syu`, preserving `manifest.toml` settings, extensions, and restarting running FPM instances.
 - **Installed PHP health checks in `phpup doctor`** detecting broken shared-library links and extension startup failures and suggesting `phpup rebuild --broken`.
+- **SLSA build provenance attestations** via `actions/attest-build-provenance` in `.github/workflows/release.yml`, **Linux ARM64 (`aarch64-unknown-linux-gnu`)** release builds, and ARM64 support in `install.sh`.
+- **Supply-chain security & maintenance**: `rustsec/audit-check` job and weekly schedule in CI, `.github/dependabot.yml`, `SECURITY.md`, Node 24-compatible GitHub Action upgrades, and stripped/thin-LTO release binaries (`[profile.release]`).
 
 ## [1.0.0] - 2026-12-31
 

@@ -17,7 +17,7 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -45,10 +45,41 @@ jobs:
           tar -C "$stage" -czf "phpup-${tag}-${target}.tar.gz" phpup README.md LICENSE
           rm -rf "$stage"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: phpup-x86_64-unknown-linux-gnu
           path: phpup-*-x86_64-unknown-linux-gnu.tar.gz
+
+  build-linux-arm64:
+    name: Build (aarch64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu
+
+      - name: Package archive
+        run: |
+          tag="${GITHUB_REF_NAME:-dev}"
+          target="aarch64-unknown-linux-gnu"
+          stage="$(mktemp -d)"
+          cp "target/${target}/release/phpup" "$stage/phpup"
+          cp README.md LICENSE "$stage/"
+          tar -C "$stage" -czf "phpup-${tag}-${target}.tar.gz" phpup README.md LICENSE
+          rm -rf "$stage"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: phpup-aarch64-unknown-linux-gnu
+          path: phpup-*-aarch64-unknown-linux-gnu.tar.gz
 
   build-macos:
     name: Build (${{ matrix.target }})
@@ -63,7 +94,7 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -83,7 +114,7 @@ jobs:
           tar -C "$stage" -czf "phpup-${tag}-${target}.tar.gz" phpup README.md LICENSE
           rm -rf "$stage"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: phpup-${{ matrix.target }}
           path: phpup-*-${{ matrix.target }}.tar.gz
@@ -91,21 +122,30 @@ jobs:
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, build-macos]
-    runs-on: home-k8s
+    needs: [build-linux, build-linux-arm64, build-macos]
+    runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256 checksums
+      - name: Generate and verify SHA256 checksums
         working-directory: dist
-        run: sha256sum phpup-*.tar.gz > SHA256SUMS.txt
+        run: |
+          sha256sum phpup-*.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
 
-      - uses: softprops/action-gh-release@v2
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/phpup-*.tar.gz
+
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/phpup-*.tar.gz

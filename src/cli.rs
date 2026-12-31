@@ -19,6 +19,7 @@ use crate::fpm;
 use crate::ini;
 use crate::paths::{self, PhpUpPaths};
 use crate::releases;
+use crate::self_update;
 use crate::shell::{self, ShellKind};
 use crate::ui;
 use crate::variants;
@@ -349,6 +350,26 @@ pub enum Commands {
         /// Define `__phpup_prompt` helper for shell prompts
         #[arg(long)]
         prompt: bool,
+    },
+
+    /// Update the phpup binary from GitHub Releases (verifies SHA-256 and provenance)
+    #[command(
+        name = "self-update",
+        after_help = "Examples:\n  phpup self-update\n  phpup self-update --check\n  phpup self-update --version v1.1.0\n  phpup self-update --verify-attestation"
+    )]
+    SelfUpdate {
+        /// Check for a newer release without installing it
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag (e.g. v1.1.0)
+        #[arg(long)]
+        version: Option<String>,
+        /// Reinstall even if already on the target version
+        #[arg(short = 'f', long)]
+        force: bool,
+        /// Require GitHub build provenance verification via `gh attestation verify`
+        #[arg(long)]
+        verify_attestation: bool,
     },
 
     /// Generate shell tab completions
@@ -1311,6 +1332,23 @@ pub fn run() -> Result<()> {
             prompt,
         } => {
             print!("{}", shell::render_init_script(&paths, shell, auto, prompt));
+        }
+
+        Commands::SelfUpdate {
+            check,
+            version,
+            force,
+            verify_attestation,
+        } => {
+            self_update::run_self_update(
+                &paths,
+                &self_update::SelfUpdateOptions {
+                    version,
+                    check,
+                    force,
+                    verify_attestation,
+                },
+            )?;
         }
 
         Commands::Completions { shell } => {

@@ -29,6 +29,7 @@ detect_target() {
         Linux)
             case "$arch" in
                 x86_64|amd64) printf 'x86_64-unknown-linux-gnu' ;;
+                aarch64|arm64) printf 'aarch64-unknown-linux-gnu' ;;
                 *)
                     printf 'error: no prebuilt Linux binary for %s; install with `cargo install --git https://github.com/%s`\n' "$arch" "$REPO" >&2
                     exit 1
@@ -96,6 +97,16 @@ main() {
     fi
 
     verify_sha256 "${tmpdir}/${archive}" "$expected"
+
+    if [ "${PHPUP_VERIFY_ATTESTATION:-0}" = "1" ]; then
+        need_cmd gh
+        gh attestation verify "${tmpdir}/${archive}" --repo "$REPO"
+        printf 'Build provenance attestation verified.\n'
+    elif command -v gh >/dev/null 2>&1; then
+        if gh attestation verify "${tmpdir}/${archive}" --repo "$REPO" >/dev/null 2>&1; then
+            printf 'Build provenance attestation verified.\n'
+        fi
+    fi
 
     tar -C "$tmpdir" -xzf "${tmpdir}/${archive}"
     mkdir -p "$INSTALL_DIR"
