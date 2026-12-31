@@ -500,12 +500,14 @@ pub fn preflight_check(plan: &BuildPlan, probe: &PlatformProbe) -> PreflightRepo
 
 fn validate_sapis(sapis: &[String]) -> Result<()> {
     if sapis.is_empty() {
-        return Err(anyhow!("At least one SAPI (cli or fpm) must be specified"));
+        return Err(anyhow!(
+            "At least one SAPI (cli, fpm, or cgi) must be specified"
+        ));
     }
     for sapi in sapis {
-        if sapi != "cli" && sapi != "fpm" {
+        if sapi != "cli" && sapi != "fpm" && sapi != "cgi" {
             return Err(anyhow!(
-                "Unsupported SAPI '{sapi}'. phpup v1 supports 'cli' and 'fpm'."
+                "Unsupported SAPI '{sapi}'. Supported SAPIs: 'cli', 'fpm', 'cgi'."
             ));
         }
     }
@@ -1252,27 +1254,23 @@ pub fn patch_fpm_www_conf(config_text: &str, socket_path: &Path) -> String {
 }
 
 fn smoke_test_php(prefix: &Path, sapis: &[String]) -> Result<()> {
-    if sapis.iter().any(|s| s == "cli") {
-        let php_bin = prefix.join("bin").join("php");
-        let out = Command::new(&php_bin)
+    for sapi in sapis {
+        let bin = match sapi.as_str() {
+            "cli" => prefix.join("bin").join("php"),
+            "fpm" => prefix.join("sbin").join("php-fpm"),
+            "cgi" => prefix.join("bin").join("php-cgi"),
+            _ => continue,
+        };
+        let out = Command::new(&bin)
             .arg("-v")
             .output()
-            .with_context(|| format!("Failed to run {}", php_bin.display()))?;
+            .with_context(|| format!("Failed to run {}", bin.display()))?;
         if !out.status.success() {
             return Err(anyhow!(
                 "Smoke test failed for {}: {}",
-                php_bin.display(),
+                bin.display(),
                 String::from_utf8_lossy(&out.stderr)
             ));
-        }
-    } else if sapis.iter().any(|s| s == "fpm") {
-        let fpm_bin = prefix.join("sbin").join("php-fpm");
-        let out = Command::new(&fpm_bin)
-            .arg("-v")
-            .output()
-            .with_context(|| format!("Failed to run {}", fpm_bin.display()))?;
-        if !out.status.success() {
-            return Err(anyhow!("Smoke test failed for {}", fpm_bin.display()));
         }
     }
     Ok(())
@@ -1360,6 +1358,7 @@ pub fn check_install_health(paths: &PhpUpPaths, version_name: &str) -> InstallHe
     let bins = [
         ("php", paths.version_php_bin(version_name)),
         ("php-fpm", paths.version_fpm_bin(version_name)),
+        ("php-cgi", paths.version_cgi_bin(version_name)),
     ];
     let mut checked_any = false;
     let mut reasons: Vec<String> = Vec::new();
@@ -1403,7 +1402,7 @@ pub fn check_install_health(paths: &PhpUpPaths, version_name: &str) -> InstallHe
 
     if !checked_any {
         return InstallHealth::Broken {
-            reasons: vec!["neither bin/php nor sbin/php-fpm exists".to_owned()],
+            reasons: vec!["neither bin/php, sbin/php-fpm, nor bin/php-cgi exists".to_owned()],
         };
     }
 

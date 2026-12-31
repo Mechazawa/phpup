@@ -179,6 +179,10 @@ impl PhpUpPaths {
         self.version_sbin_dir(name).join("php-fpm")
     }
 
+    pub fn version_cgi_bin(&self, name: &str) -> PathBuf {
+        self.version_bin_dir(name).join("php-cgi")
+    }
+
     pub fn ensure_base_dirs(&self) -> Result<()> {
         for dir in [
             self.root().to_path_buf(),
@@ -218,7 +222,11 @@ impl PhpUpPaths {
             };
             let php_bin = path.join("bin").join("php");
             let fpm_bin = path.join("sbin").join("php-fpm");
-            if !is_executable_file(&php_bin) && !is_executable_file(&fpm_bin) {
+            let cgi_bin = path.join("bin").join("php-cgi");
+            if !is_executable_file(&php_bin)
+                && !is_executable_file(&fpm_bin)
+                && !is_executable_file(&cgi_bin)
+            {
                 continue;
             }
 
@@ -401,6 +409,7 @@ impl PhpUpPaths {
     pub fn is_version_installed(&self, name: &str) -> bool {
         is_executable_file(&self.version_php_bin(name))
             || is_executable_file(&self.version_fpm_bin(name))
+            || is_executable_file(&self.version_cgi_bin(name))
     }
 
     pub fn require_active_or_selected(&self, explicit: Option<&str>) -> Result<String> {

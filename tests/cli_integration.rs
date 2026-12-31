@@ -1186,3 +1186,33 @@ fn cli_fpm_status_includes_other_running_pools() {
         "got: {txt}"
     );
 }
+
+#[test]
+fn cli_install_sapi_cgi_and_rejects_unknown_sapi() {
+    let root = TempDir::new().unwrap();
+    let ok_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["install", "8.4.0RC1", "--sapi", "cli,fpm,cgi", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_txt = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(ok_txt.contains("--enable-cgi"), "got: {ok_txt}");
+    assert!(!ok_txt.contains("--disable-cgi"), "got: {ok_txt}");
+
+    let bad_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["install", "8.4.0RC1", "--sapi", "bogus", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr).contains("Unsupported SAPI"),
+        "got: {}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+}

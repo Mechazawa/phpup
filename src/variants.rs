@@ -720,7 +720,6 @@ pub fn build_configure_args(req: &ConfigureRequest<'_>) -> Vec<String> {
             prefix.display()
         ),
         "--disable-all".to_owned(),
-        "--disable-cgi".to_owned(),
         "--enable-short-tags".to_owned(),
     ];
 
@@ -747,9 +746,10 @@ pub fn build_configure_args(req: &ConfigureRequest<'_>) -> Vec<String> {
         })
         .collect();
 
-    // Single-pass SAPI selection (CLI and/or FPM).
+    // Single-pass SAPI selection (CLI, FPM, and/or CGI).
     let want_cli = sapis.iter().any(|s| s.eq_ignore_ascii_case("cli"));
     let want_fpm = sapis.iter().any(|s| s.eq_ignore_ascii_case("fpm"));
+    let include_cgi = sapis.iter().any(|s| s.eq_ignore_ascii_case("cgi"));
     if want_cli {
         args.push("--enable-cli".to_owned());
     } else {
@@ -762,6 +762,11 @@ pub fn build_configure_args(req: &ConfigureRequest<'_>) -> Vec<String> {
         }
     } else {
         args.push("--disable-fpm".to_owned());
+    }
+    if include_cgi {
+        args.push("--enable-cgi".to_owned());
+    } else {
+        args.push("--disable-cgi".to_owned());
     }
 
     // Linux multiarch libdir hint
@@ -1294,5 +1299,20 @@ mod tests {
         assert!(args85_static.contains(&"--enable-static".to_owned()));
         assert!(args85_static.contains(&"--disable-shared".to_owned()));
         assert!(!args85_static.contains(&"--disable-opcache".to_owned()));
+        assert!(args85_static.contains(&"--disable-cgi".to_owned()));
+        assert!(!args85_static.contains(&"--enable-cgi".to_owned()));
+
+        let args_cgi = build_configure_args(&ConfigureRequest {
+            version: &PhpVersion::new(8, 4, 5),
+            prefix: Path::new("/opt/php/8.4.5"),
+            sapis: &["cli".to_owned(), "fpm".to_owned(), "cgi".to_owned()],
+            enabled: &BTreeSet::new(),
+            disabled: &BTreeSet::new(),
+            probe: &probe,
+            extra_user_args: &[],
+            static_build: false,
+        });
+        assert!(args_cgi.contains(&"--enable-cgi".to_owned()));
+        assert!(!args_cgi.contains(&"--disable-cgi".to_owned()));
     }
 }

@@ -64,7 +64,7 @@ pub enum Commands {
         /// External extensions to install after PHP builds (PECL, PIE, GitHub)
         #[arg(long = "ext", value_delimiter = ',')]
         exts: Vec<String>,
-        /// SAPIs to compile in one pass (cli, fpm)
+        /// SAPIs to compile in one pass (cli, fpm, cgi)
         #[arg(long = "sapi", value_delimiter = ',')]
         sapis: Option<Vec<String>>,
         /// Seed php.ini from php.ini-production instead of php.ini-development
