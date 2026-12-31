@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build (x86_64-unknown-linux-gnu)
+    runs-on: home-k8s
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure Cargo cache directories
+        run: |
+          if [ -d /cache ] && [ -w /cache ]; then
+            echo "CARGO_HOME=/cache/cargo" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_DIR=/cache/target" >> "$GITHUB_ENV"
+            mkdir -p /cache/cargo /cache/target
+          else
+            echo "CARGO_HOME=${RUNNER_TEMP}/cargo" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+
+      - name: Package archive
+        run: |
+          tag="${GITHUB_REF_NAME:-dev}"
+          target="x86_64-unknown-linux-gnu"
+          stage="$(mktemp -d)"
+          cp "${CARGO_TARGET_DIR:-target}/${target}/release/phpup" "$stage/phpup"
+          cp README.md "$stage/README.md"
+          tar -C "$stage" -czf "phpup-${tag}-${target}.tar.gz" phpup README.md
+          rm -rf "$stage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phpup-x86_64-unknown-linux-gnu
+          path: phpup-*-x86_64-unknown-linux-gnu.tar.gz
+
+  build-macos:
+    name: Build (${{ matrix.target }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package archive
+        run: |
+          tag="${GITHUB_REF_NAME:-dev}"
+          target="${{ matrix.target }}"
+          stage="$(mktemp -d)"
+          cp "target/${target}/release/phpup" "$stage/phpup"
+          cp README.md "$stage/README.md"
+          tar -C "$stage" -czf "phpup-${tag}-${target}.tar.gz" phpup README.md
+          rm -rf "$stage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phpup-${{ matrix.target }}
+          path: phpup-*-${{ matrix.target }}.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-macos]
+    runs-on: home-k8s
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: sha256sum phpup-*.tar.gz > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/phpup-*.tar.gz
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
