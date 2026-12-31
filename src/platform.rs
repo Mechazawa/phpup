@@ -269,7 +269,9 @@ impl PlatformProbe {
         &self,
         version: &PhpVersion,
         enabled_variants: &BTreeSet<String>,
+        extra_lib_paths: &[PathBuf],
         user_env: &BTreeMap<String, String>,
+        add_rpath: bool,
     ) -> BTreeMap<String, String> {
         let mut env_map = BTreeMap::new();
         let mut pkg_paths: Vec<PathBuf> = Vec::new();
@@ -277,6 +279,36 @@ impl PlatformProbe {
         let mut cppflags: Vec<String> = Vec::new();
         let mut cxxflags: Vec<String> = Vec::new();
         let mut path_prefixes: Vec<PathBuf> = Vec::new();
+
+        // User-declared library prefixes take priority before Homebrew/system defaults.
+        for prefix in extra_lib_paths {
+            if prefix.file_name().is_some_and(|n| n == "pkgconfig") && prefix.is_dir() {
+                pkg_paths.push(prefix.clone());
+            }
+            let bin = prefix.join("bin");
+            if bin.is_dir() {
+                path_prefixes.push(bin);
+            }
+            for pc_rel in ["lib/pkgconfig", "lib64/pkgconfig", "share/pkgconfig"] {
+                let pc = prefix.join(pc_rel);
+                if pc.is_dir() {
+                    pkg_paths.push(pc);
+                }
+            }
+            for lib_rel in ["lib", "lib64"] {
+                let lib = prefix.join(lib_rel);
+                if lib.is_dir() {
+                    ldflags.push(format!("-L{}", lib.display()));
+                    if add_rpath {
+                        ldflags.push(format!("-Wl,-rpath,{}", lib.display()));
+                    }
+                }
+            }
+            let inc = prefix.join("include");
+            if inc.is_dir() {
+                cppflags.push(format!("-I{}", inc.display()));
+            }
+        }
 
         if self.os == OsKind::MacOs {
             let openssl_formula = self.preferred_openssl_formula(version);
@@ -622,6 +654,36 @@ fn merge_flags(
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+/// Expand a leading `~` or `~/` using `HOME` and trim surrounding whitespace.
+pub fn expand_lib_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Merge multiple string path lists, trimming whitespace, skipping blanks, and preserving
+/// first-seen order without duplicates.
+pub fn merge_lib_paths<'a>(lists: impl IntoIterator<Item = &'a [String]>) -> Vec<String> {
+    let mut out = Vec::new();
+    for list in lists {
+        for raw in list {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
 /// Extract `-I/path` and `-I /path` include directories from `CPPFLAGS` (falling back to the
 /// host `CPPFLAGS` environment variable when `cppflags` is `None`).
 pub fn extract_include_dirs(cppflags: Option<&str>) -> Vec<PathBuf> {
@@ -833,8 +895,13 @@ mod tests {
         user_env.insert("CPPFLAGS".to_owned(), "-I/custom/include".to_owned());
         user_env.insert("CC".to_owned(), "clang".to_owned());
 
-        let env_map =
-            probe.build_env_for_php(&PhpVersion::new(8, 4, 0), &BTreeSet::new(), &user_env);
+        let env_map = probe.build_env_for_php(
+            &PhpVersion::new(8, 4, 0),
+            &BTreeSet::new(),
+            &[],
+            &user_env,
+            true,
+        );
         let pc = env_map.get("PKG_CONFIG_PATH").unwrap();
         assert!(pc.starts_with("/custom/lib/pkgconfig:"), "got: {pc}");
         assert!(
@@ -878,5 +945,70 @@ mod tests {
         };
         assert!(probe.header_exists_with_extra("custompkg/test.h", &dirs));
         assert!(!probe.header_exists_with_extra("custompkg/test.h", &[]));
+    }
+
+    #[test]
+    fn extra_lib_paths_wire_pkg_config_rpath_cppflags_and_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prefix = tmp.path().join("custom-ssl");
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        fs::create_dir_all(prefix.join("lib/pkgconfig")).unwrap();
+        fs::create_dir_all(prefix.join("include")).unwrap();
+        fs::write(prefix.join("include/foo.h"), "").unwrap();
+
+        let probe = PlatformProbe {
+            os: OsKind::Linux,
+            arch: "x86_64".to_owned(),
+            brew_prefix: None,
+            brew_opt_entries: BTreeMap::new(),
+            pkg_manager: PackageManager::Apt,
+            multiarch_libdir: None,
+        };
+
+        let env_dyn = probe.build_env_for_php(
+            &PhpVersion::new(8, 4, 0),
+            &BTreeSet::new(),
+            std::slice::from_ref(&prefix),
+            &BTreeMap::new(),
+            true,
+        );
+        assert!(env_dyn
+            .get("PATH")
+            .unwrap()
+            .contains(&prefix.join("bin").display().to_string()));
+        assert!(env_dyn
+            .get("PKG_CONFIG_PATH")
+            .unwrap()
+            .contains(&prefix.join("lib/pkgconfig").display().to_string()));
+        let ld_dyn = env_dyn.get("LDFLAGS").unwrap();
+        assert!(
+            ld_dyn.contains(&format!("-L{}", prefix.join("lib").display())),
+            "got: {ld_dyn}"
+        );
+        assert!(
+            ld_dyn.contains(&format!("-Wl,-rpath,{}", prefix.join("lib").display())),
+            "got: {ld_dyn}"
+        );
+        let cpp = env_dyn.get("CPPFLAGS").unwrap();
+        assert!(
+            cpp.contains(&format!("-I{}", prefix.join("include").display())),
+            "got: {cpp}"
+        );
+
+        let env_static = probe.build_env_for_php(
+            &PhpVersion::new(8, 4, 0),
+            &BTreeSet::new(),
+            std::slice::from_ref(&prefix),
+            &BTreeMap::new(),
+            false,
+        );
+        assert!(!env_static.get("LDFLAGS").unwrap().contains("-Wl,-rpath,"));
+
+        let merged = merge_lib_paths([
+            ["/a".to_owned(), " ".to_owned(), "/b".to_owned()].as_slice(),
+            ["/b".to_owned(), "/c".to_owned()].as_slice(),
+        ]);
+        assert_eq!(merged, vec!["/a", "/b", "/c"]);
+        assert_eq!(expand_lib_path("  /opt/ssl  "), PathBuf::from("/opt/ssl"));
     }
 }

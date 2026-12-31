@@ -121,41 +121,62 @@ pub fn run_doctor(
 
     let mut missing_packages: BTreeSet<String> = BTreeSet::new();
 
-    // Determine which variants to check (explicit profile, version manifest, or default profile).
-    let (scope_label, variants_to_check): (String, BTreeSet<String>) =
-        if let Some(prof_name) = profile {
-            let prof = cfg
-                .get_profile(prof_name)
-                .ok_or_else(|| anyhow!("Profile '{prof_name}' not found"))?;
+    // Determine which variants, library prefixes, and env overrides to check
+    // (explicit profile, version manifest, or default profile).
+    let (scope_label, variants_to_check, scope_lib_paths, scope_env): (
+        String,
+        BTreeSet<String>,
+        Vec<String>,
+        BTreeMap<String, String>,
+    ) = if let Some(prof_name) = profile {
+        let prof = cfg
+            .get_profile(prof_name)
+            .ok_or_else(|| anyhow!("Profile '{prof_name}' not found"))?;
+        (
+            format!("profile '{prof_name}'"),
+            prof.variants.iter().cloned().collect(),
+            prof.lib_paths.clone(),
+            prof.env.clone(),
+        )
+    } else if let Some(spec) = version {
+        let name = paths.require_active_or_selected(Some(spec))?;
+        let manifest_path = paths.version_manifest(&name);
+        if manifest_path.is_file() {
+            let m = InstallManifest::load(&manifest_path)?;
             (
-                format!("profile '{prof_name}'"),
-                prof.variants.iter().cloned().collect(),
+                format!("PHP {name}"),
+                m.variants.into_iter().collect(),
+                m.lib_paths,
+                m.env,
             )
-        } else if let Some(spec) = version {
-            let name = paths.require_active_or_selected(Some(spec))?;
-            let manifest_path = paths.version_manifest(&name);
-            if manifest_path.is_file() {
-                (
-                    format!("PHP {name}"),
-                    InstallManifest::load(&manifest_path)?
-                        .variants
-                        .into_iter()
-                        .collect(),
-                )
-            } else {
-                (
-                    format!("profile '{}'", cfg.default_profile),
-                    cfg.get_profile(&cfg.default_profile)
-                        .map_or_default(|p| p.variants.iter().cloned().collect()),
-                )
-            }
         } else {
+            let default_prof = cfg.get_profile(&cfg.default_profile);
             (
                 format!("profile '{}'", cfg.default_profile),
-                cfg.get_profile(&cfg.default_profile)
-                    .map_or_default(|p| p.variants.iter().cloned().collect()),
+                default_prof.map_or_default(|p| p.variants.iter().cloned().collect()),
+                default_prof.map_or_default(|p| p.lib_paths.clone()),
+                default_prof.map_or_default(|p| p.env.clone()),
             )
-        };
+        }
+    } else {
+        let default_prof = cfg.get_profile(&cfg.default_profile);
+        (
+            format!("profile '{}'", cfg.default_profile),
+            default_prof.map_or_default(|p| p.variants.iter().cloned().collect()),
+            default_prof.map_or_default(|p| p.lib_paths.clone()),
+            default_prof.map_or_default(|p| p.env.clone()),
+        )
+    };
+
+    let merged_lib_paths =
+        crate::platform::merge_lib_paths([scope_lib_paths.as_slice(), cfg.lib_paths.as_slice()]);
+    let effective_lib_paths: Vec<std::path::PathBuf> = merged_lib_paths
+        .iter()
+        .map(|s| crate::platform::expand_lib_path(s))
+        .collect();
+    if !merged_lib_paths.is_empty() {
+        println!("  Lib dirs: {}", merged_lib_paths.join(", "));
+    }
 
     println!("\n{}", style("Build tools").bold());
     for tool in REQUIRED_TOOLS {
@@ -211,7 +232,9 @@ pub fn run_doctor(
     let env_map = probe.build_env_for_php(
         &PhpVersion::new(8, 4, 0),
         &variants_to_check,
-        &BTreeMap::new(),
+        &effective_lib_paths,
+        &scope_env,
+        true,
     );
     let extra_pc_paths: Vec<std::path::PathBuf> = env_map
         .get("PKG_CONFIG_PATH")

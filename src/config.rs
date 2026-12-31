@@ -89,6 +89,8 @@ pub struct GlobalConfig {
     pub release_cache_ttl_hours: u64,
     #[serde(default)]
     pub jobs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lib_paths: Vec<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, BuildProfile>,
 }
@@ -108,6 +110,7 @@ impl Default for GlobalConfig {
                 ini: BTreeMap::new(),
                 production_ini: false,
                 static_build: false,
+                lib_paths: Vec::new(),
             },
         );
         profiles.insert(
@@ -122,6 +125,7 @@ impl Default for GlobalConfig {
                 ini: BTreeMap::new(),
                 production_ini: false,
                 static_build: false,
+                lib_paths: Vec::new(),
             },
         );
         Self {
@@ -130,6 +134,7 @@ impl Default for GlobalConfig {
             keep_distfiles: false,
             release_cache_ttl_hours: default_cache_ttl(),
             jobs: None,
+            lib_paths: Vec::new(),
             profiles,
         }
     }
@@ -205,6 +210,8 @@ pub struct BuildProfile {
     pub production_ini: bool,
     #[serde(default)]
     pub static_build: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lib_paths: Vec<String>,
 }
 
 impl Default for BuildProfile {
@@ -219,6 +226,7 @@ impl Default for BuildProfile {
             ini: BTreeMap::new(),
             production_ini: false,
             static_build: false,
+            lib_paths: Vec::new(),
         }
     }
 }
@@ -257,6 +265,8 @@ pub struct InstalledExtension {
     pub ini_file: Option<String>,
     #[serde(default)]
     pub configure_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lib_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,6 +287,8 @@ pub struct InstallManifest {
     pub configure_args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lib_paths: Vec<String>,
     #[serde(default)]
     pub extensions: Vec<InstalledExtension>,
     #[serde(default)]
@@ -312,6 +324,7 @@ impl InstallManifest {
             ini: self.ini.clone(),
             production_ini: self.production_ini,
             static_build: self.static_build,
+            lib_paths: self.lib_paths.clone(),
         }
     }
 
@@ -353,6 +366,8 @@ pub struct ProjectConfig {
     pub extensions: Vec<String>,
     #[serde(default)]
     pub ini: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lib_paths: Vec<String>,
 }
 
 impl ProjectConfig {
@@ -417,6 +432,7 @@ mod tests {
             ini: BTreeMap::from([("memory_limit".to_owned(), "512M".to_owned())]),
             production_ini: false,
             static_build: false,
+            lib_paths: Vec::new(),
         };
         manifest.upsert_extension(InstalledExtension {
             name: "redis".to_owned(),
@@ -427,6 +443,7 @@ mod tests {
             enabled: true,
             ini_file: Some("20-redis.ini".to_owned()),
             configure_args: Vec::new(),
+            lib_paths: Vec::new(),
         });
         manifest.save(&path).unwrap();
 

@@ -43,6 +43,7 @@ pub struct InstallOptions {
     pub no_preflight: bool,
     pub extra_ini: BTreeMap<String, String>,
     pub extra_configure_args: Vec<String>,
+    pub lib_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +51,7 @@ pub struct PlannedExtension {
     pub spec: String,
     pub configure_args: Vec<String>,
     pub enabled: bool,
+    pub lib_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -78,6 +80,8 @@ pub struct BuildPlan {
     pub ini: BTreeMap<String, String>,
     /// User-declared env overrides persisted to `manifest.toml`.
     pub user_env: BTreeMap<String, String>,
+    /// User-declared library prefixes persisted to `manifest.toml`.
+    pub lib_paths: Vec<String>,
     /// Computed host/Homebrew build env passed to configure/make (never persisted to manifest).
     pub build_env: BTreeMap<String, String>,
     pub configure_args: Vec<String>,
@@ -122,6 +126,7 @@ pub fn resolve_base_profile(
                         spec: s.clone(),
                         configure_args: Vec::new(),
                         enabled: true,
+                        lib_paths: Vec::new(),
                     })
                     .collect();
                 return Ok((Some(from.to_owned()), profile, planned_exts));
@@ -168,6 +173,7 @@ pub fn resolve_base_profile(
             spec: s.clone(),
             configure_args: Vec::new(),
             enabled: true,
+            lib_paths: Vec::new(),
         })
         .collect();
     Ok((Some(name.to_owned()), profile, planned_exts))
@@ -181,6 +187,7 @@ fn planned_exts_from_manifest(manifest: &InstallManifest) -> Vec<PlannedExtensio
             spec: e.spec.clone(),
             configure_args: e.configure_args.clone(),
             enabled: e.enabled,
+            lib_paths: e.lib_paths.clone(),
         })
         .collect()
 }
@@ -302,6 +309,7 @@ pub fn prepare_build_plan(
                 spec: ext.clone(),
                 configure_args: Vec::new(),
                 enabled: true,
+                lib_paths: Vec::new(),
             });
         }
     }
@@ -349,7 +357,20 @@ pub fn prepare_build_plan(
     }
 
     let user_env = base.env;
-    let build_env = probe.build_env_for_php(&resolved.version, &enabled, &user_env);
+    let lib_paths =
+        crate::platform::merge_lib_paths([base.lib_paths.as_slice(), opts.lib_dirs.as_slice()]);
+    let effective_lib_paths: Vec<PathBuf> =
+        crate::platform::merge_lib_paths([lib_paths.as_slice(), cfg.lib_paths.as_slice()])
+            .iter()
+            .map(|s| crate::platform::expand_lib_path(s))
+            .collect();
+    let build_env = probe.build_env_for_php(
+        &resolved.version,
+        &enabled,
+        &effective_lib_paths,
+        &user_env,
+        !static_build,
+    );
     let configure_args = variants::build_configure_args(&variants::ConfigureRequest {
         version: &resolved.version,
         prefix: &prefix,
@@ -372,6 +393,7 @@ pub fn prepare_build_plan(
         extensions,
         ini: base.ini,
         user_env,
+        lib_paths,
         build_env,
         configure_args,
         extra_user_args,
@@ -546,6 +568,9 @@ pub fn print_build_plan(plan: &BuildPlan) {
         SourceInfo::Github { url, .. } | SourceInfo::Url { url } => {
             println!("  Source:     {url}");
         }
+    }
+    if !plan.lib_paths.is_empty() {
+        println!("  Lib dirs:   {}", plan.lib_paths.join(", "));
     }
     if !plan.build_env.is_empty() {
         println!("  Env:");
@@ -764,6 +789,7 @@ pub fn install_php(
                 verbose: opts.verbose,
                 configure_args: ext_plan.configure_args.clone(),
                 sapi: None,
+                lib_paths: ext_plan.lib_paths.clone(),
             },
         )?;
         if !ext_plan.enabled {
@@ -805,6 +831,7 @@ fn manifest_from_plan(
         disabled_variants: plan.disabled_variants.iter().cloned().collect(),
         configure_args: plan.extra_user_args.clone(),
         env: plan.user_env.clone(),
+        lib_paths: plan.lib_paths.clone(),
         extensions,
         ini: plan.ini.clone(),
         production_ini: plan.production_ini,
@@ -1311,6 +1338,7 @@ pub fn rebuild_versions(
             no_preflight: opts.no_preflight,
             extra_ini: BTreeMap::new(),
             extra_configure_args: Vec::new(),
+            lib_dirs: Vec::new(),
         };
 
         match install_php(paths, cfg, &install_opts) {
@@ -1468,6 +1496,7 @@ pub fn upgrade_versions(
             no_preflight: false,
             extra_ini: BTreeMap::new(),
             extra_configure_args: Vec::new(),
+            lib_dirs: Vec::new(),
         };
 
         install_php(paths, cfg, &install_opts)?;
@@ -1541,6 +1570,7 @@ mod tests {
             extensions: Vec::new(),
             ini: BTreeMap::new(),
             user_env,
+            lib_paths: Vec::new(),
             build_env,
             configure_args: Vec::new(),
             extra_user_args: Vec::new(),
@@ -1567,6 +1597,7 @@ mod tests {
             enabled: false,
             ini_file: Some("90-xdebug.ini".to_owned()),
             configure_args: vec!["--enable-xdebug-dev".to_owned()],
+            lib_paths: Vec::new(),
         });
         let planned = planned_exts_from_manifest(&with_ext);
         assert_eq!(planned.len(), 1);

@@ -396,6 +396,10 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
                     .as_ref()
                     .map_or_default(|c| c.ini.clone()),
                 extra_configure_args: Vec::new(),
+                lib_dirs: det
+                    .project_config
+                    .as_ref()
+                    .map_or_default(|c| c.lib_paths.clone()),
             };
 
             let manifest = builder::install_php(paths, cfg, &install_opts)?;

@@ -26,6 +26,7 @@ pub struct ExtInstallOptions {
     pub verbose: bool,
     pub configure_args: Vec<String>,
     pub sapi: Option<String>,
+    pub lib_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +233,7 @@ pub fn install_extension(
                 enabled: true,
                 ini_file: None,
                 configure_args: Vec::new(),
+                lib_paths: Vec::new(),
             };
             return Ok(installed);
         }
@@ -305,7 +307,26 @@ pub fn install_extension(
     let probe = PlatformProbe::detect();
     let mut env_variants = BTreeSet::new();
     env_variants.insert(fetched.ext_name.to_ascii_lowercase());
-    let env = probe.build_env_for_php(&target_php_ver, &env_variants, &BTreeMap::default());
+    let empty_env = BTreeMap::new();
+    let manifest_env = manifest.as_ref().map_or(&empty_env, |m| &m.env);
+    let manifest_lib_paths = manifest
+        .as_ref()
+        .map_or(&[][..], |m| m.lib_paths.as_slice());
+    let effective_lib_paths: Vec<PathBuf> = crate::platform::merge_lib_paths([
+        opts.lib_paths.as_slice(),
+        manifest_lib_paths,
+        cfg.lib_paths.as_slice(),
+    ])
+    .iter()
+    .map(|s| crate::platform::expand_lib_path(s))
+    .collect();
+    let env = probe.build_env_for_php(
+        &target_php_ver,
+        &env_variants,
+        &effective_lib_paths,
+        manifest_env,
+        true,
+    );
 
     let jobs = opts
         .jobs
@@ -431,6 +452,7 @@ pub fn install_extension(
         enabled: true,
         ini_file: Some(ini_filename),
         configure_args: opts.configure_args.clone(),
+        lib_paths: opts.lib_paths.clone(),
     };
 
     if let Some(ref mut m) = manifest {

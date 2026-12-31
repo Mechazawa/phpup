@@ -785,3 +785,51 @@ fn cli_auto_quiet_fish_handles_subdirs_and_unmatched_revert() {
         "got: {env_rev}"
     );
 }
+
+#[test]
+fn cli_install_dry_run_and_doctor_honor_lib_dirs() {
+    let root = TempDir::new().unwrap();
+    let lib_prefix = TempDir::new().unwrap();
+    fs::create_dir_all(lib_prefix.path().join("bin")).unwrap();
+    fs::create_dir_all(lib_prefix.path().join("lib/pkgconfig")).unwrap();
+    fs::create_dir_all(lib_prefix.path().join("include")).unwrap();
+    let prefix_str = lib_prefix.path().display().to_string();
+
+    let dry_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["install", "8.4.0RC1", "--lib-dir", &prefix_str, "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_txt = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(
+        dry_txt.contains(&format!("Lib dirs:   {prefix_str}")),
+        "got: {dry_txt}"
+    );
+    assert!(dry_txt.contains("PKG_CONFIG_PATH="), "got: {dry_txt}");
+    assert!(dry_txt.contains("LDFLAGS="), "got: {dry_txt}");
+    assert!(dry_txt.contains("-Wl,-rpath,"), "got: {dry_txt}");
+    assert!(dry_txt.contains("CPPFLAGS="), "got: {dry_txt}");
+    assert!(dry_txt.contains("PATH="), "got: {dry_txt}");
+
+    fs::write(
+        root.path().join("config.toml"),
+        format!("lib_paths = [\"{prefix_str}\"]\n"),
+    )
+    .unwrap();
+    let doc_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success());
+    let doc_txt = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(
+        doc_txt.contains(&format!("Lib dirs: {prefix_str}")),
+        "got: {doc_txt}"
+    );
+}

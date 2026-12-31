@@ -94,6 +94,9 @@ pub enum Commands {
         /// Skip upfront tool/library preflight dependency checks
         #[arg(long)]
         no_preflight: bool,
+        /// Custom library prefix(es) to wire into `PKG_CONFIG_PATH`, `PATH`, `LDFLAGS`, and `CPPFLAGS`
+        #[arg(long = "lib-dir", value_delimiter = ',')]
+        lib_dirs: Vec<String>,
         /// Raw arguments passed verbatim to ./configure after `--`
         #[arg(last = true)]
         configure_args: Vec<String>,
@@ -415,6 +418,9 @@ pub enum ExtCommands {
         /// Stream full compiler output
         #[arg(short = 'v', long)]
         verbose: bool,
+        /// Custom library prefix(es) to wire into `PKG_CONFIG_PATH`, `PATH`, `LDFLAGS`, and `CPPFLAGS`
+        #[arg(long = "lib-dir", value_delimiter = ',')]
+        lib_dirs: Vec<String>,
         /// Raw flags passed to extension ./configure after `--`
         #[arg(last = true)]
         configure_args: Vec<String>,
@@ -559,6 +565,7 @@ pub fn run() -> Result<()> {
             verbose,
             refresh,
             no_preflight,
+            lib_dirs,
             configure_args,
         } => {
             let opts = InstallOptions {
@@ -581,6 +588,7 @@ pub fn run() -> Result<()> {
                 no_preflight,
                 extra_ini: BTreeMap::new(),
                 extra_configure_args: configure_args,
+                lib_dirs,
             };
             builder::install_php(&paths, &cfg, &opts)?;
         }
@@ -1002,6 +1010,9 @@ pub fn run() -> Result<()> {
                 if !m.disabled_variants.is_empty() {
                     println!("  Disabled: {}", m.disabled_variants.join(", "));
                 }
+                if !m.lib_paths.is_empty() {
+                    println!("  Lib dirs: {}", m.lib_paths.join(", "));
+                }
                 if !m.extensions.is_empty() {
                     let list: Vec<String> = m
                         .extensions
@@ -1139,6 +1150,7 @@ pub fn run() -> Result<()> {
                 php,
                 jobs,
                 verbose,
+                lib_dirs,
                 configure_args,
             } => {
                 let name = paths.require_active_or_selected(php.as_deref())?;
@@ -1153,6 +1165,7 @@ pub fn run() -> Result<()> {
                             verbose,
                             configure_args: configure_args.clone(),
                             sapi: None,
+                            lib_paths: lib_dirs.clone(),
                         },
                     )?;
                 }
