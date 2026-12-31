@@ -991,3 +991,25 @@ fn cli_upgrade_jobs_and_ext_list_php_flag() {
     );
     assert!(String::from_utf8_lossy(&list_out.stdout).contains("intl"));
 }
+
+#[test]
+fn cli_ini_set_accepts_negative_values_without_double_dash() {
+    let root = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core"]);
+
+    let out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["ini", "set", "memory_limit", "-1", "--php", "8.4.5"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ini_path = root
+        .path()
+        .join("versions/8.4.5/etc/conf.d/99-phpup-user.ini");
+    let body = fs::read_to_string(&ini_path).unwrap();
+    assert!(body.contains("memory_limit = -1"), "got: {body}");
+}

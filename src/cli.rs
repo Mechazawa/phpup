@@ -501,6 +501,7 @@ pub enum IniCommands {
     /// Set a directive cleanly (recorded in manifest.toml for upgrades)
     Set {
         key: String,
+        #[arg(allow_hyphen_values = true)]
         value: String,
         #[arg(long)]
         php: Option<String>,
