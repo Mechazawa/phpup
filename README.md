@@ -2,11 +2,11 @@
 
 Install, switch, and upgrade PHP versions and extensions on macOS and Linux.
 
-- **Single binary, no PHP required** — switching never breaks on a new PHP release.
-- **Zero manual flag setup** — finds Homebrew, system libraries, and OpenSSL versions automatically.
-- **Live progress** — real build progress bars and clear error output, no log tailing.
-- **Declarative upgrades** — every install saves its variants, extensions, and `php.ini` overrides.
-- **Project-aware** — `phpup auto` reads `.phpup.toml`, `.php-version`, `.tool-versions`, `composer.lock`, and `composer.json`.
+- **Standalone binary** — written in Rust with no runtime PHP dependency.
+- **Automatic library discovery** — locates Homebrew, system libraries, and matching OpenSSL versions automatically.
+- **Live build progress** — shows progress bars and surfaced compiler errors while writing full build logs.
+- **Declarative installs** — saves each version's variants, extensions, library paths, and `php.ini` overrides for upgrades and rebuilds.
+- **Project-aware switching** — `phpup auto` reads `.phpup.toml`, `.php-version`, `.tool-versions`, `composer.lock`, and `composer.json`.
 
 Supports PHP **7.4+** (CLI and FPM).
 
