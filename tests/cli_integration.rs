@@ -1112,3 +1112,50 @@ fn cli_auto_hook_notifications_switch_revert_and_missing() {
     );
     assert!(miss_err.contains("7.4.*"), "got: {miss_err}");
 }
+
+#[test]
+fn cli_fpm_status_includes_other_running_pools() {
+    let root = TempDir::new().unwrap();
+    let make_fpm = |name: &str| {
+        create_mock_php(root.path(), name, name, &["Core"]);
+        let sbin = root.path().join("versions").join(name).join("sbin");
+        fs::create_dir_all(&sbin).unwrap();
+        let fpm_bin = sbin.join("php-fpm");
+        fs::write(&fpm_bin, "#!/bin/sh\necho 'PHP (fpm-fcgi)'\n").unwrap();
+        let mut perms = fs::metadata(&fpm_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fpm_bin, perms).unwrap();
+    };
+    make_fpm("8.5.14");
+    make_fpm("8.2.37");
+    fs::write(root.path().join("default"), "8.5.14\n").unwrap();
+
+    // Simulate a live PID for 8.2.37 using the current test process PID.
+    let run_dir = root.path().join("versions/8.2.37/var/run");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(
+        run_dir.join("php-fpm.pid"),
+        format!("{}\n", std::process::id()),
+    )
+    .unwrap();
+
+    let out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["fpm", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let txt = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        txt.contains("8.5.14") && txt.contains("stopped"),
+        "got: {txt}"
+    );
+    assert!(
+        txt.contains("8.2.37") && txt.contains("running"),
+        "got: {txt}"
+    );
+}

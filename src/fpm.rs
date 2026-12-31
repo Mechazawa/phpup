@@ -168,8 +168,23 @@ pub fn status(paths: &PhpUpPaths, version_name: Option<&str>, all: bool) -> Resu
             .into_iter()
             .map(|v| v.name)
             .collect()
-    } else {
+    } else if version_name.is_some() {
         vec![paths.require_active_or_selected(version_name)?]
+    } else {
+        let mut list = Vec::new();
+        if let Ok(active) = paths.require_active_or_selected(None) {
+            list.push(active);
+        }
+        for v in paths.list_installed_versions()? {
+            if is_running(paths, &v.name) && !list.contains(&v.name) {
+                list.push(v.name);
+            }
+        }
+        if list.is_empty() {
+            println!("No php-fpm pools running (no active PHP selected).");
+            return Ok(());
+        }
+        list
     };
 
     if targets.is_empty() {
