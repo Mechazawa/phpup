@@ -3,11 +3,11 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
-use console::Term;
+use console::{style, Term};
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -60,10 +60,12 @@ impl ReleaseCache {
         paths.ensure_base_dirs()?;
         let file = paths.releases_cache_file();
         let json = serde_json::to_string_pretty(self)?;
-        let tmp = file.with_extension("json.tmp");
+        let tmp = file.with_file_name(format!("releases.json.tmp.{}", std::process::id()));
         fs::write(&tmp, json).with_context(|| format!("Failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &file)
-            .with_context(|| format!("Failed to rename {} to {}", tmp.display(), file.display()))?;
+        fs::rename(&tmp, &file).with_context(|| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed to rename {} to {}", tmp.display(), file.display())
+        })?;
         Ok(())
     }
 
@@ -485,7 +487,10 @@ pub fn download_file(
         .and_then(|v| v.to_str().ok())
     {
         if ct.contains("text/html")
-            && (url.contains(".tar") || url.ends_with(".tgz") || url.ends_with(".zip"))
+            && (url.contains(".tar")
+                || Path::new(url).extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("tgz") || e.eq_ignore_ascii_case("zip")
+                }))
         {
             return Err(anyhow!(
                 "Expected archive from {url}, but server returned Content-Type: {ct}"
@@ -493,9 +498,10 @@ pub fn download_file(
         }
     }
 
+    let start = Instant::now();
     let total_size = resp.content_length().unwrap_or(0);
-    let show_bar = Term::stderr().is_term() && total_size > 0;
-    let pb = if show_bar {
+    let is_tty = Term::stderr().is_term();
+    let pb = if is_tty && total_size > 0 {
         let bar = ProgressBar::new(total_size);
         bar.set_style(
             ProgressStyle::with_template(
@@ -506,7 +512,17 @@ pub fn download_file(
         );
         bar.set_message(format!("Downloading {label}"));
         bar
+    } else if is_tty {
+        let bar = ProgressBar::new_spinner();
+        bar.set_style(
+            ProgressStyle::with_template("{spinner:.cyan} {msg} {bytes} ({bytes_per_sec})")
+                .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+        );
+        bar.set_message(format!("Downloading {label}"));
+        bar.enable_steady_tick(Duration::from_millis(80));
+        bar
     } else {
+        eprintln!("==> Downloading {label}...");
         ProgressBar::hidden()
     };
 
@@ -520,15 +536,23 @@ pub fn download_file(
     let mut out = File::create(&part_path)
         .with_context(|| format!("Failed to create {}", part_path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
 
     loop {
+        if ui::is_interrupted() {
+            pb.finish_and_clear();
+            ui::restore_cursor();
+            let _ = fs::remove_file(&part_path);
+            return Err(anyhow!("Download interrupted by signal"));
+        }
         let n = resp.read(&mut buf)?;
         if n == 0 {
             break;
         }
         out.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
+        total_bytes += n as u64;
         pb.inc(n as u64);
     }
     out.flush()?;
@@ -551,6 +575,12 @@ pub fn download_file(
             dest.display()
         )
     })?;
+    eprintln!(
+        "{} Downloaded {label} ({}, {})",
+        style("✓").green().bold(),
+        crate::clean::format_bytes(total_bytes),
+        ui::format_duration(start.elapsed())
+    );
     Ok(dest.to_path_buf())
 }
 
@@ -558,7 +588,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file =
         File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {

@@ -310,7 +310,7 @@ fn cli_init_completions_doctor_and_use_env_file() {
         .output()
         .unwrap();
     assert!(comp_out.status.success());
-    assert!(!comp_out.stdout.is_empty());
+    assert_ne!(comp_out.stdout, [] as [u8; 0]);
 
     // doctor runs cleanly even if some system libs are missing
     let doc_out = Command::new(phpup_bin())
@@ -373,4 +373,179 @@ fn cli_variant_typo_suggestion_list_system_and_ext_project_hints() {
     assert!(ext_txt.contains("Missing for current project:"));
     assert!(ext_txt.contains("pdo_mysql"));
     assert!(ext_txt.contains("redis"));
+}
+
+#[test]
+fn cli_generated_bash_init_and_installer_pass_syntax_check() {
+    let root = TempDir::new().unwrap();
+    let init_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["init", "bash", "--auto", "--prompt"])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+
+    let script_path = root.path().join("init.sh");
+    fs::write(&script_path, &init_out.stdout).unwrap();
+    let bash_check = Command::new("bash")
+        .args(["-n", script_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        bash_check.status.success(),
+        "bash -n failed: {}",
+        String::from_utf8_lossy(&bash_check.stderr)
+    );
+
+    let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
+    let sh_check = Command::new("sh")
+        .args(["-n", installer.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        sh_check.status.success(),
+        "sh -n install.sh failed: {}",
+        String::from_utf8_lossy(&sh_check.stderr)
+    );
+
+    // Ensure generated bash init script executes cleanly under strict `set -eu` (nounset).
+    let bash_run = Command::new("bash")
+        .args([
+            "-eu",
+            "-c",
+            &format!(
+                "source '{}' && __phpup_prompt",
+                script_path.to_str().unwrap()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bash_run.status.success(),
+        "bash -eu source init.sh failed: {}",
+        String::from_utf8_lossy(&bash_run.stderr)
+    );
+}
+
+#[test]
+fn cli_variants_typo_hint_grouped_auto_info_and_dry_run() {
+    let root = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core", "intl"]);
+
+    // variants command lists built-in variants with default markers
+    let var_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["variants"])
+        .output()
+        .unwrap();
+    assert!(var_out.status.success());
+    let var_txt = String::from_utf8_lossy(&var_out.stdout);
+    assert!(var_txt.contains("Available variants"));
+    assert!(var_txt.contains("intl"));
+    assert!(var_txt.contains("openssl"));
+
+    // unknown version in `use` suggests closest installed version
+    let use_err = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["use", "8.4.6"])
+        .output()
+        .unwrap();
+    assert!(!use_err.status.success());
+    let err_txt = String::from_utf8_lossy(&use_err.stderr);
+    assert!(err_txt.contains("Did you mean '8.4.5'?"), "got: {err_txt}");
+
+    // real-style composer.lock with empty [] arrays and 15 packages sharing >=8.1
+    let packages: Vec<String> = (1..=15)
+        .map(|i| format!(r#"{{"name": "vendor/pkg-{i}", "require": {{"php": ">=8.1"}}}}"#))
+        .collect();
+    fs::write(
+        project.path().join("composer.lock"),
+        format!(
+            r#"{{
+                "platform": [],
+                "platform-dev": [],
+                "platform-overrides": [],
+                "packages": [{}],
+                "packages-dev": []
+            }}"#,
+            packages.join(",")
+        ),
+    )
+    .unwrap();
+    let auto_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["auto", "--dir", project.path().to_str().unwrap(), "--check"])
+        .output()
+        .unwrap();
+    assert!(
+        auto_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let auto_txt = String::from_utf8_lossy(&auto_out.stdout);
+    assert!(auto_txt.contains("15 sources"), "got: {auto_txt}");
+    assert!(auto_txt.contains("8.4.5"), "got: {auto_txt}");
+
+    // info shows disk size and [disabled] extension badge
+    let manifest_with_disabled = r#"name = "8.4.5"
+version = "8.4.5"
+installed_at = "2026-12-31T00:00:00Z"
+profile = "default"
+sapis = ["cli", "fpm"]
+variants = ["curl", "intl"]
+disabled_variants = []
+configure_args = []
+production_ini = false
+
+[source]
+type = "release"
+version = "8.4.5"
+url = "https://www.php.net/distributions/php-8.4.5.tar.xz"
+
+[env]
+
+[ini]
+
+[[extensions]]
+name = "xdebug"
+spec = "xdebug@3.4.0"
+version = "3.4.0"
+source = "pecl"
+zend = true
+enabled = false
+"#;
+    fs::write(
+        root.path().join("versions/8.4.5/manifest.toml"),
+        manifest_with_disabled,
+    )
+    .unwrap();
+    let info_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_ACTIVE", "8.4.5")
+        .args(["info"])
+        .output()
+        .unwrap();
+    assert!(info_out.status.success());
+    let info_txt = String::from_utf8_lossy(&info_out.stdout);
+    assert!(info_txt.contains("Size:"), "got: {info_txt}");
+    assert!(
+        info_txt.contains("xdebug@3.4.0 [disabled]"),
+        "got: {info_txt}"
+    );
+
+    // install 8.4.0RC1 --dry-run succeeds and prints build plan
+    let dry_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["install", "8.4.0RC1", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_txt = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(dry_txt.contains("Build plan:"), "got: {dry_txt}");
+    assert!(dry_txt.contains("./configure"), "got: {dry_txt}");
 }

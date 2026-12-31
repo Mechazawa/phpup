@@ -1,9 +1,102 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+
+/// Deserialize a JSON object into `BTreeMap<String, String>` while also accepting PHP's
+/// `json_encode([])` empty array `[]` and skipping non-string map values (e.g. `"ext-pcntl": false`).
+fn deserialize_string_map_or_empty_seq<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct MapOrEmptySeq;
+
+    impl<'de> Visitor<'de> for MapOrEmptySeq {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object or an empty JSON array")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::invalid_type(
+                    de::Unexpected::Seq,
+                    &"an empty JSON array or object",
+                ));
+            }
+            Ok(BTreeMap::new())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((key, val)) = map.next_entry::<String, serde_json::Value>()? {
+                if let Some(s) = val.as_str() {
+                    out.insert(key, s.to_owned());
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(MapOrEmptySeq)
+}
+
+/// Deserialize a JSON object into `BTreeMap<String, serde_json::Value>` while accepting `[]`.
+fn deserialize_value_map_or_empty_seq<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, serde_json::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct ValueMapOrEmptySeq;
+
+    impl<'de> Visitor<'de> for ValueMapOrEmptySeq {
+        type Value = BTreeMap<String, serde_json::Value>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object or an empty JSON array")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::invalid_type(
+                    de::Unexpected::Seq,
+                    &"an empty JSON array or object",
+                ));
+            }
+            Ok(BTreeMap::new())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((key, val)) = map.next_entry::<String, serde_json::Value>()? {
+                out.insert(key, val);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(ValueMapOrEmptySeq)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ComposerRequirements {
@@ -30,9 +123,13 @@ impl ComposerRequirements {
 
 #[derive(Debug, Deserialize)]
 struct ComposerJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_map_or_empty_seq")]
     require: BTreeMap<String, String>,
-    #[serde(default, rename = "require-dev")]
+    #[serde(
+        default,
+        rename = "require-dev",
+        deserialize_with = "deserialize_string_map_or_empty_seq"
+    )]
     require_dev: BTreeMap<String, String>,
     #[serde(default)]
     config: Option<ComposerConfig>,
@@ -40,17 +137,25 @@ struct ComposerJson {
 
 #[derive(Debug, Deserialize)]
 struct ComposerConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_value_map_or_empty_seq")]
     platform: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ComposerLock {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_map_or_empty_seq")]
     platform: BTreeMap<String, String>,
-    #[serde(default, rename = "platform-dev")]
+    #[serde(
+        default,
+        rename = "platform-dev",
+        deserialize_with = "deserialize_string_map_or_empty_seq"
+    )]
     platform_dev: BTreeMap<String, String>,
-    #[serde(default, rename = "platform-overrides")]
+    #[serde(
+        default,
+        rename = "platform-overrides",
+        deserialize_with = "deserialize_string_map_or_empty_seq"
+    )]
     platform_overrides: BTreeMap<String, String>,
     #[serde(default)]
     packages: Vec<ComposerPackage>,
@@ -61,7 +166,7 @@ struct ComposerLock {
 #[derive(Debug, Deserialize)]
 struct ComposerPackage {
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_map_or_empty_seq")]
     require: BTreeMap<String, String>,
 }
 
@@ -141,7 +246,7 @@ pub fn parse_composer_lock(path: &Path, include_dev: bool) -> Result<ComposerReq
 fn collect_req_map(map: &BTreeMap<String, String>, source: &str, out: &mut ComposerRequirements) {
     for (dep, constraint) in map {
         let lower = dep.to_ascii_lowercase();
-        if lower == "php" {
+        if lower == "php" || (cfg!(target_pointer_width = "64") && lower == "php-64bit") {
             out.php_constraints
                 .push((source.to_owned(), constraint.clone()));
         } else if let Some(ext) = lower.strip_prefix("ext-") {
@@ -246,5 +351,69 @@ mod tests {
         assert!(reqs.extensions.contains("mbstring"));
         assert!(reqs.extensions.contains("pdo_pgsql"));
         assert!(reqs.extensions.contains("dom"));
+    }
+
+    #[test]
+    fn handles_php_empty_arrays_non_string_values_and_php64bit() {
+        let tmp = TempDir::new().unwrap();
+        let lock_path = tmp.path().join("composer.lock");
+        fs::write(
+            &lock_path,
+            r#"{
+                "platform": [],
+                "platform-dev": [],
+                "platform-overrides": [],
+                "packages": [
+                    {
+                        "name": "vendor/empty-req",
+                        "require": []
+                    },
+                    {
+                        "name": "vendor/sixtyfour",
+                        "require": {
+                            "php-64bit": "^8.2"
+                        }
+                    }
+                ],
+                "packages-dev": []
+            }"#,
+        )
+        .unwrap();
+
+        let lock = parse_composer_lock(&lock_path, true).unwrap();
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(lock.php_constraints.len(), 1);
+            assert_eq!(lock.php_constraints[0].1, "^8.2");
+        }
+
+        let json_path = tmp.path().join("composer.json");
+        fs::write(
+            &json_path,
+            r#"{
+                "require": { "php": ">=8.1", "ext-intl": "*" },
+                "require-dev": [],
+                "config": {
+                    "platform": {
+                        "php": "8.2.15",
+                        "ext-pcntl": false
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let json = parse_composer_json(&json_path, true).unwrap();
+        assert_eq!(
+            json.platform_override.as_ref().map(|x| x.1.as_str()),
+            Some("8.2.15")
+        );
+        assert!(json.extensions.contains("intl"));
+
+        let empty_platform = tmp.path().join("empty-platform.json");
+        fs::write(
+            &empty_platform,
+            r#"{ "require": [], "config": { "platform": [] } }"#,
+        )
+        .unwrap();
+        assert!(parse_composer_json(&empty_platform, true).is_ok());
     }
 }

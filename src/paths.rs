@@ -21,6 +21,28 @@ pub struct InstalledVersion {
     pub prefix: PathBuf,
 }
 
+/// Reject version or profile names that could escape directories or collide with reserved keywords.
+pub fn validate_version_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(anyhow!("Name cannot be empty"));
+    }
+    if matches!(name, "." | ".." | "system" | "auto") {
+        return Err(anyhow!("Name '{name}' is reserved"));
+    }
+    if name.starts_with('.') || name.starts_with('-') {
+        return Err(anyhow!("Name '{name}' cannot start with '.' or '-'"));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+    {
+        return Err(anyhow!(
+            "Name '{name}' contains invalid characters (allowed: letters, digits, '.', '_', '+', '-')"
+        ));
+    }
+    Ok(())
+}
+
 impl PhpUpPaths {
     pub fn from_env() -> Result<Self> {
         if let Ok(custom) = env::var("PHPUP_ROOT") {
@@ -191,7 +213,8 @@ impl PhpUpPaths {
                 continue;
             };
             let php_bin = path.join("bin").join("php");
-            if !is_executable_file(&php_bin) {
+            let fpm_bin = path.join("sbin").join("php-fpm");
+            if !is_executable_file(&php_bin) && !is_executable_file(&fpm_bin) {
                 continue;
             }
 
@@ -205,7 +228,14 @@ impl PhpUpPaths {
         }
 
         installed.sort_by(|a, b| match (&b.version, &a.version) {
-            (Some(vb), Some(va)) => vb.cmp(va).then_with(|| a.name.cmp(&b.name)),
+            (Some(vb), Some(va)) => vb
+                .cmp(va)
+                .then_with(|| {
+                    let a_canonical = a.name == va.to_string();
+                    let b_canonical = b.name == vb.to_string();
+                    b_canonical.cmp(&a_canonical)
+                })
+                .then_with(|| a.name.cmp(&b.name)),
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
             (None, None) => a.name.cmp(&b.name),
@@ -297,6 +327,11 @@ impl PhpUpPaths {
         self.default_version()
     }
 
+    pub fn is_version_installed(&self, name: &str) -> bool {
+        is_executable_file(&self.version_php_bin(name))
+            || is_executable_file(&self.version_fpm_bin(name))
+    }
+
     pub fn require_active_or_selected(&self, explicit: Option<&str>) -> Result<String> {
         if let Some(spec) = explicit {
             let resolved = self
@@ -310,13 +345,20 @@ impl PhpUpPaths {
         let active = self.active_version()?.ok_or_else(|| {
             anyhow!("No active PHP version managed by phpup. Run `phpup use <version>` or pass `--php <version>`.")
         })?;
-        if !self.version_php_bin(&active).is_file() {
+        let resolved = if self.is_version_installed(&active) {
+            active
+        } else if let Some(found) = self
+            .resolve_installed_name(&active)?
+            .filter(|n| n != "system")
+        {
+            found
+        } else {
             return Err(anyhow!(
                 "Active PHP version '{active}' is not installed under {}",
                 self.versions_dir().display()
             ));
-        }
-        Ok(active)
+        };
+        Ok(resolved)
     }
 }
 
@@ -377,11 +419,15 @@ mod tests {
 
         let list = paths.list_installed_versions().unwrap();
         assert_eq!(list.len(), 4);
-        assert_eq!(list[0].name, "8.4-zts");
-        assert_eq!(list[1].name, "8.4.12");
+        assert_eq!(list[0].name, "8.4.12");
+        assert_eq!(list[1].name, "8.4-zts");
         assert_eq!(list[2].name, "8.4.5");
         assert_eq!(list[3].name, "8.3.12");
 
+        assert_eq!(
+            paths.resolve_installed_name("8.4").unwrap().as_deref(),
+            Some("8.4.12")
+        );
         assert_eq!(
             paths.resolve_installed_name("8.4.5").unwrap().as_deref(),
             Some("8.4.5")
@@ -402,5 +448,34 @@ mod tests {
             Some("system")
         );
         assert_eq!(paths.resolve_installed_name("8.1").unwrap(), None);
+    }
+
+    #[test]
+    fn recognizes_fpm_only_install_and_validates_names() {
+        let tmp = TempDir::new().unwrap();
+        let paths = PhpUpPaths::from_root(tmp.path());
+        let sbin = paths.version_sbin_dir("8.4.5");
+        fs::create_dir_all(&sbin).unwrap();
+        let fpm_bin = sbin.join("php-fpm");
+        fs::write(&fpm_bin, "#!/bin/sh\necho fpm\n").unwrap();
+        let mut perms = fs::metadata(&fpm_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fpm_bin, perms).unwrap();
+
+        assert!(paths.is_version_installed("8.4.5"));
+        let list = paths.list_installed_versions().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "8.4.5");
+
+        assert!(validate_version_name("8.4.5").is_ok());
+        assert!(validate_version_name("8.4-zts+debug_1").is_ok());
+        for bad in [
+            "", ".", "..", "system", "auto", "-bad", ".hidden", "a/b", "a\\b", "a b", "a;b",
+        ] {
+            assert!(
+                validate_version_name(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
     }
 }

@@ -6,6 +6,7 @@ use std::process::Command;
 use std::str::FromStr;
 
 use crate::semver::PhpVersion;
+use crate::variants;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsKind {
@@ -43,6 +44,7 @@ pub struct PlatformProbe {
     pub os: OsKind,
     pub arch: String,
     pub brew_prefix: Option<PathBuf>,
+    pub brew_opt_entries: BTreeMap<String, PathBuf>,
     pub pkg_manager: PackageManager,
     pub multiarch_libdir: Option<String>,
 }
@@ -62,6 +64,7 @@ impl PlatformProbe {
         } else {
             None
         };
+        let brew_opt_entries = brew_prefix.as_deref().map_or_default(scan_brew_opt_entries);
         let pkg_manager = detect_package_manager(os, brew_prefix.is_some());
         let multiarch_libdir = if os == OsKind::Linux {
             detect_multiarch_libdir()
@@ -73,6 +76,7 @@ impl PlatformProbe {
             os,
             arch,
             brew_prefix,
+            brew_opt_entries,
             pkg_manager,
             multiarch_libdir,
         }
@@ -83,47 +87,12 @@ impl PlatformProbe {
     }
 
     pub fn brew_formula_prefix(&self, formula: &str) -> Option<PathBuf> {
+        if !self.brew_opt_entries.is_empty() {
+            return lookup_brew_formula(&self.brew_opt_entries, formula);
+        }
         let root = self.brew_prefix.as_ref()?;
-        let opt_dir = root.join("opt");
-        let opt_path = opt_dir.join(formula);
-        if opt_path.is_dir() {
-            return Some(opt_path);
-        }
-        // Scan versioned keg-only formulas (e.g. `icu4c@77`, `icu4c@76`) when unversioned link is absent.
-        if !formula.contains('@') && opt_dir.is_dir() {
-            let prefix_pat = format!("{formula}@");
-            let mut matches: Vec<(u32, PathBuf)> = fs::read_dir(&opt_dir)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().to_str()?.to_owned();
-                    let rest = name.strip_prefix(&prefix_pat)?;
-                    let ver = parse_leading_major(rest).unwrap_or(0);
-                    let path = e.path();
-                    path.is_dir().then_some((ver, path))
-                })
-                .collect();
-            matches.sort_by_key(|a| std::cmp::Reverse(a.0));
-            if let Some((_, best)) = matches.into_iter().next() {
-                return Some(best);
-            }
-        }
-        // Fallback: ask brew directly for non-standard/versioned formulas
-        let out = Command::new("brew")
-            .args(["--prefix", formula])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if s.is_empty() {
-            return None;
-        }
-        let p = PathBuf::from(s);
-        p.is_dir().then_some(p)
+        let opt_path = root.join("opt").join(formula);
+        opt_path.is_dir().then_some(opt_path)
     }
 
     pub fn header_exists(&self, rel_header: &str) -> bool {
@@ -137,9 +106,85 @@ impl PlatformProbe {
         if let Some(ref brew) = self.brew_prefix {
             include_dirs.push(brew.join("include"));
         }
+        for opt_prefix in self.brew_opt_entries.values() {
+            include_dirs.push(opt_prefix.join("include"));
+        }
         include_dirs
             .into_iter()
             .any(|dir| dir.join(rel_header).is_file())
+    }
+
+    /// On macOS, Apple's `/usr/bin/bison` is 2.3, which cannot compile PHP 7.4+.
+    pub fn check_bison_ok(&self) -> bool {
+        if self.os == OsKind::MacOs {
+            if self.brew_formula_prefix("bison").is_some() {
+                return true;
+            }
+            if let Ok(out) = Command::new("bison").arg("--version").output() {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    return parse_bison_major(&stdout).is_some_and(|m| m >= 3);
+                }
+            }
+            false
+        } else {
+            which::which("bison").is_ok()
+        }
+    }
+
+    /// Check system/Homebrew dependencies for the selected variants and return
+    /// `(variant_name, missing_package_names)` for each unsatisfied variant.
+    pub fn missing_variant_deps(
+        &self,
+        enabled_variants: &BTreeSet<String>,
+        extra_pc_paths: &[PathBuf],
+    ) -> Vec<(String, Vec<String>)> {
+        let mut missing = Vec::new();
+        for v_name in enabled_variants {
+            let Some(def) = variants::find_variant(v_name) else {
+                continue;
+            };
+            if def.deps.is_empty() {
+                continue;
+            }
+            let mut missing_for_var = Vec::new();
+            for dep in def.deps {
+                let ok = if self.os == OsKind::MacOs {
+                    dep.brew
+                        .iter()
+                        .any(|f| self.brew_formula_prefix(f).is_some())
+                        || dep
+                            .pkg_config
+                            .iter()
+                            .any(|pc| self.pkg_config_exists(pc, extra_pc_paths))
+                        || dep.headers.iter().any(|h| self.header_exists(h))
+                } else {
+                    (dep.pkg_config.is_empty() && dep.headers.is_empty())
+                        || dep
+                            .pkg_config
+                            .iter()
+                            .any(|pc| self.pkg_config_exists(pc, extra_pc_paths))
+                        || dep.headers.iter().any(|h| self.header_exists(h))
+                };
+                if !ok {
+                    let pkgs = match self.pkg_manager {
+                        PackageManager::Brew => dep.brew,
+                        PackageManager::Apt => dep.apt,
+                        PackageManager::Dnf => dep.dnf,
+                        PackageManager::Pacman => dep.pacman,
+                        PackageManager::Apk => dep.apk,
+                        PackageManager::Unknown => dep.pkg_config,
+                    };
+                    for p in pkgs {
+                        missing_for_var.push((*p).to_owned());
+                    }
+                }
+            }
+            if !missing_for_var.is_empty() {
+                missing.push((v_name.clone(), missing_for_var));
+            }
+        }
+        missing
     }
 
     pub fn pkg_config_exists(&self, pkg: &str, extra_paths: &[PathBuf]) -> bool {
@@ -193,7 +238,7 @@ impl PlatformProbe {
     }
 
     /// Select the appropriate Homebrew OpenSSL formula for a PHP version.
-    /// PHP < 8.1 cannot build cleanly against OpenSSL 3 (RSA_SSLV23_PADDING removed).
+    /// PHP < 8.1 cannot build cleanly against OpenSSL 3 (`RSA_SSLV23_PADDING` removed).
     pub fn preferred_openssl_formula(&self, version: &PhpVersion) -> &'static str {
         if version < &PhpVersion::new(8, 1, 0) {
             "openssl@1.1"
@@ -258,6 +303,14 @@ impl PlatformProbe {
                 "librabbitmq",
                 "libmemcached",
                 "librdkafka",
+                "zstd",
+                "lz4",
+                "snappy",
+                "brotli",
+                "libevent",
+                "libuv",
+                "c-ares",
+                "protobuf",
                 openssl_formula,
             ];
 
@@ -541,8 +594,51 @@ fn join_paths(prefixes: &[PathBuf], existing: Option<std::ffi::OsString>) -> Str
     parts.join(":")
 }
 
+fn scan_brew_opt_entries(brew_prefix: &Path) -> BTreeMap<String, PathBuf> {
+    let mut map = BTreeMap::new();
+    let opt_dir = brew_prefix.join("opt");
+    if let Ok(entries) = fs::read_dir(&opt_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    map.insert(name.to_owned(), path);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn lookup_brew_formula(entries: &BTreeMap<String, PathBuf>, formula: &str) -> Option<PathBuf> {
+    if let Some(exact) = entries.get(formula) {
+        return Some(exact.clone());
+    }
+    if !formula.contains('@') {
+        let prefix_pat = format!("{formula}@");
+        let best = entries
+            .iter()
+            .filter_map(|(name, path)| {
+                let rest = name.strip_prefix(&prefix_pat)?;
+                let ver = parse_leading_major(rest).unwrap_or(0);
+                Some((ver, path))
+            })
+            .max_by_key(|(ver, _)| *ver);
+        if let Some((_, path)) = best {
+            return Some(path.clone());
+        }
+    }
+    None
+}
+
+pub fn parse_bison_major(version_output: &str) -> Option<u32> {
+    let first_line = version_output.lines().next()?;
+    let token = first_line.split_whitespace().last()?;
+    parse_leading_major(token)
+}
+
 fn parse_leading_major(ver: &str) -> Option<u32> {
-    let digits: String = ver.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = ver.chars().take_while(char::is_ascii_digit).collect();
     u32::from_str(&digits).ok()
 }
 
@@ -556,6 +652,7 @@ mod tests {
             os: OsKind::MacOs,
             arch: "aarch64".to_owned(),
             brew_prefix: None,
+            brew_opt_entries: BTreeMap::new(),
             pkg_manager: PackageManager::Brew,
             multiarch_libdir: None,
         };
@@ -591,9 +688,42 @@ mod tests {
     }
 
     #[test]
-    fn parse_leading_major_handles_icu_versions() {
+    fn parse_leading_major_handles_icu_and_bison_versions() {
         assert_eq!(parse_leading_major("75.1"), Some(75));
         assert_eq!(parse_leading_major("77.1"), Some(77));
         assert_eq!(parse_leading_major("74.2"), Some(74));
+        assert_eq!(parse_bison_major("bison (GNU Bison) 2.3\n"), Some(2));
+        assert_eq!(parse_bison_major("bison (GNU Bison) 3.8.2\n"), Some(3));
+    }
+
+    #[test]
+    fn brew_opt_lookup_prefers_exact_then_highest_versioned_formula() {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "icu4c@76".to_owned(),
+            PathBuf::from("/opt/homebrew/opt/icu4c@76"),
+        );
+        entries.insert(
+            "icu4c@77".to_owned(),
+            PathBuf::from("/opt/homebrew/opt/icu4c@77"),
+        );
+        entries.insert(
+            "openssl@1.1".to_owned(),
+            PathBuf::from("/opt/homebrew/opt/openssl@1.1"),
+        );
+        entries.insert(
+            "openssl@3".to_owned(),
+            PathBuf::from("/opt/homebrew/opt/openssl@3"),
+        );
+
+        assert_eq!(
+            lookup_brew_formula(&entries, "icu4c"),
+            Some(PathBuf::from("/opt/homebrew/opt/icu4c@77"))
+        );
+        assert_eq!(
+            lookup_brew_formula(&entries, "openssl@1.1"),
+            Some(PathBuf::from("/opt/homebrew/opt/openssl@1.1"))
+        );
+        assert_eq!(lookup_brew_formula(&entries, "missing"), None);
     }
 }

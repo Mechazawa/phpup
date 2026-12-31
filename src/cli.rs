@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -16,15 +17,18 @@ use crate::doctor;
 use crate::ext::{self, ExtInstallOptions};
 use crate::fpm;
 use crate::ini;
-use crate::paths::PhpUpPaths;
+use crate::paths::{self, PhpUpPaths};
 use crate::releases;
 use crate::shell::{self, ShellKind};
+use crate::ui;
+use crate::variants;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "phpup",
     version,
-    about = "A fast, declarative PHP version and extension manager for macOS and Linux"
+    about = "A fast, declarative PHP version and extension manager for macOS and Linux",
+    after_help = "Examples:\n  phpup doctor\n  phpup install 8.4 --with intl,gd --ext redis\n  phpup auto --install\n  phpup upgrade 8.4\n  eval \"$(phpup init zsh --auto --prompt)\""
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -34,7 +38,10 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Install a PHP version
-    #[command(alias = "i")]
+    #[command(
+        alias = "i",
+        after_help = "Examples:\n  phpup install 8.4\n  phpup install 8.4 --with intl,gd --without pear --ext redis,xdebug/xdebug\n  phpup install 8.4 --from 8.3 --dry-run\n  phpup install 8.4.5 -- --enable-dtrace"
+    )]
     Install {
         /// Version spec (e.g. 8.4, 8.4.5, latest, 8.4.0RC1, github:php/php-src@master)
         spec: Option<String>,
@@ -80,13 +87,19 @@ pub enum Commands {
         /// Force refresh of the php.net release cache
         #[arg(long)]
         refresh: bool,
+        /// Skip upfront tool/library preflight dependency checks
+        #[arg(long)]
+        no_preflight: bool,
         /// Raw arguments passed verbatim to ./configure after `--`
         #[arg(last = true)]
         configure_args: Vec<String>,
     },
 
     /// Upgrade an installed PHP version using its saved manifest
-    #[command(alias = "up")]
+    #[command(
+        alias = "up",
+        after_help = "Examples:\n  phpup upgrade 8.4\n  phpup upgrade --all --keep-old\n  phpup upgrade 8.4 --minor --dry-run"
+    )]
     Upgrade {
         /// Installed version to upgrade (defaults to active version)
         target: Option<String>,
@@ -135,6 +148,9 @@ pub enum Commands {
     Off,
 
     /// Detect and activate a compatible PHP version from the current directory upward
+    #[command(
+        after_help = "Examples:\n  phpup auto --check\n  phpup auto --install\n  phpup auto --install --latest"
+    )]
     Auto {
         /// Starting directory (defaults to current working directory)
         #[arg(long)]
@@ -224,7 +240,14 @@ pub enum Commands {
         binary: String,
     },
 
+    /// List built-in build variants and show which are enabled by default
+    #[command(alias = "list-variants")]
+    Variants,
+
     /// Manage PHP extensions (PECL, PIE, GitHub, bundled, local)
+    #[command(
+        after_help = "Examples:\n  phpup ext install redis\n  phpup ext install xdebug@3.4.0\n  phpup ext install xdebug/xdebug\n  phpup ext install github:phpredis/phpredis"
+    )]
     Ext {
         #[command(subcommand)]
         command: ExtCommands,
@@ -258,6 +281,9 @@ pub enum Commands {
     Doctor {
         /// Check libraries required by a specific installed version's manifest
         version: Option<String>,
+        /// Check libraries required by a specific profile from config.toml
+        #[arg(long, conflicts_with = "version")]
+        profile: Option<String>,
     },
 
     /// Clean up staging directories, distfiles, logs, and caches
@@ -280,6 +306,9 @@ pub enum Commands {
     },
 
     /// Print shell initialization script
+    #[command(
+        after_help = "Examples:\n  eval \"$(phpup init zsh --auto --prompt)\"\n  eval \"$(phpup init bash --auto --prompt)\"\n  phpup init fish --auto --prompt | source"
+    )]
     Init {
         #[arg(value_enum)]
         shell: ShellKind,
@@ -430,6 +459,9 @@ pub enum FpmCommands {
     },
     Stop {
         version: Option<String>,
+        /// Send SIGKILL if php-fpm does not exit gracefully within 5s
+        #[arg(long)]
+        force: bool,
     },
     Restart {
         version: Option<String>,
@@ -441,6 +473,9 @@ pub enum FpmCommands {
     },
     Config {
         version: Option<String>,
+        /// Open pool configuration (php-fpm.d/www.conf) instead of php-fpm.conf
+        #[arg(long)]
+        pool: bool,
     },
     Test {
         version: Option<String>,
@@ -448,6 +483,7 @@ pub enum FpmCommands {
 }
 
 pub fn run() -> Result<()> {
+    crate::ui::install_signal_handler();
     let cli = Cli::parse();
     let paths = PhpUpPaths::from_env()?;
     let cfg = GlobalConfig::load(&paths)?;
@@ -469,6 +505,7 @@ pub fn run() -> Result<()> {
             force,
             verbose,
             refresh,
+            no_preflight,
             configure_args,
         } => {
             let opts = InstallOptions {
@@ -487,6 +524,8 @@ pub fn run() -> Result<()> {
                 force,
                 verbose,
                 refresh,
+                no_preflight,
+                extra_ini: BTreeMap::new(),
                 extra_configure_args: configure_args,
             };
             builder::install_php(&paths, &cfg, &opts)?;
@@ -515,12 +554,16 @@ pub fn run() -> Result<()> {
         }
 
         Commands::Uninstall { versions, keep_ini } => {
+            let active_before = paths.active_version()?;
             for spec in versions {
                 let resolved = paths
                     .resolve_installed_name(&spec)?
-                    .ok_or_else(|| anyhow!("PHP version '{spec}' is not installed"))?;
+                    .ok_or_else(|| not_installed_err(&paths, &spec))?;
                 if resolved == "system" {
                     return Err(anyhow!("Cannot uninstall 'system' PHP"));
+                }
+                if fpm::is_running(&paths, &resolved) {
+                    fpm::stop(&paths, &resolved, false)?;
                 }
                 if keep_ini {
                     let user_ini = paths.version_user_ini(&resolved);
@@ -533,6 +576,7 @@ pub fn run() -> Result<()> {
                     }
                 }
                 let dir = paths.version_dir(&resolved);
+                let reclaimed = clean::path_size(&dir);
                 if dir.is_dir() {
                     fs::remove_dir_all(&dir)
                         .with_context(|| format!("Failed to remove {}", dir.display()))?;
@@ -540,7 +584,14 @@ pub fn run() -> Result<()> {
                 if paths.default_version()?.as_deref() == Some(resolved.as_str()) {
                     shell::set_default_version(&paths, "system")?;
                 }
-                println!("Uninstalled PHP {resolved}.");
+                if active_before.as_deref() == Some(resolved.as_str()) {
+                    let fallback = paths.default_version()?;
+                    let _ = shell::write_env_file_if_requested(&paths, fallback.as_deref());
+                }
+                println!(
+                    "Uninstalled PHP {resolved} (reclaimed {}).",
+                    clean::format_bytes(reclaimed)
+                );
             }
         }
 
@@ -552,7 +603,7 @@ pub fn run() -> Result<()> {
             Some(spec) => {
                 let resolved = paths
                     .resolve_installed_name(&spec)?
-                    .ok_or_else(|| anyhow!("PHP version '{spec}' is not installed"))?;
+                    .ok_or_else(|| not_installed_err(&paths, &spec))?;
                 let target = (resolved != "system").then_some(resolved.as_str());
                 let written = shell::write_env_file_if_requested(&paths, target)?;
                 if written {
@@ -574,7 +625,7 @@ pub fn run() -> Result<()> {
             Some(spec) => {
                 let resolved = paths
                     .resolve_installed_name(&spec)?
-                    .ok_or_else(|| anyhow!("PHP version '{spec}' is not installed"))?;
+                    .ok_or_else(|| not_installed_err(&paths, &spec))?;
                 shell::set_default_version(&paths, &resolved)?;
                 let target = (resolved != "system").then_some(resolved.as_str());
                 let _ = shell::write_env_file_if_requested(&paths, target)?;
@@ -640,6 +691,11 @@ pub fn run() -> Result<()> {
                     println!("=== {} ===", style(&v.name).cyan().bold());
                     let code = run_with_version(&paths, &v.name, prog, args)?;
                     if code != 0 {
+                        eprintln!(
+                            "{} {} exited with status {code}",
+                            style("✗").red().bold(),
+                            v.name
+                        );
                         exit_code = code;
                     }
                 }
@@ -659,7 +715,7 @@ pub fn run() -> Result<()> {
                 } else {
                     paths
                         .resolve_installed_name(spec)?
-                        .ok_or_else(|| anyhow!("PHP version '{spec}' is not installed"))?
+                        .ok_or_else(|| not_installed_err(&paths, spec))?
                 };
                 let code = run_with_version(&paths, &target, prog, args)?;
                 if code != 0 {
@@ -701,13 +757,25 @@ pub fn run() -> Result<()> {
                 for v in &installed {
                     let is_active = active.as_deref() == Some(v.name.as_str());
                     let is_default = default_v.as_deref() == Some(v.name.as_str());
-                    let marker = if is_active { "*" } else { " " };
                     let ver_note = match &v.version {
                         Some(ver) if ver.to_string() != v.name => format!(" ({ver})"),
                         _ => String::new(),
                     };
-                    let suffix = if is_default { " [default]" } else { "" };
-                    println!("{marker} {:<16}{}{suffix}", v.name, ver_note);
+                    let suffix = if is_default {
+                        format!(" {}", style("[default]").cyan().dim())
+                    } else {
+                        String::new()
+                    };
+                    if is_active {
+                        println!(
+                            "{} {:<16}{}{suffix}",
+                            style("*").green().bold(),
+                            style(&v.name).green().bold(),
+                            ver_note
+                        );
+                    } else {
+                        println!("  {:<16}{}{suffix}", v.name, ver_note);
+                    }
                     if verbose {
                         println!("    prefix: {}", v.prefix.display());
                         let mp = paths.version_manifest(&v.name);
@@ -742,12 +810,20 @@ pub fn run() -> Result<()> {
                 let ver_str = r.version.to_string();
                 if let Some(ref f) = filter {
                     let f_clean = f.trim().trim_start_matches("php-");
-                    if !ver_str.starts_with(f_clean) && !minor_str.starts_with(f_clean) {
+                    let matches_ver = ver_str == f_clean
+                        || ver_str
+                            .strip_prefix(f_clean)
+                            .is_some_and(|rest| rest.starts_with('.'));
+                    let matches_minor = minor_str == f_clean
+                        || minor_str
+                            .strip_prefix(f_clean)
+                            .is_some_and(|rest| rest.starts_with('.'));
+                    if !matches_ver && !matches_minor {
                         continue;
                     }
                 }
                 let label = if installed_versions.contains(&ver_str) {
-                    format!("{ver_str} [installed]")
+                    format!("{ver_str} {}", style("[installed]").green())
                 } else {
                     ver_str
                 };
@@ -789,12 +865,54 @@ pub fn run() -> Result<()> {
         Commands::Info { version } => {
             let name = paths.require_active_or_selected(version.as_deref())?;
             let mp = paths.version_manifest(&name);
-            println!("{} {}", style("PHP").bold(), style(&name).cyan().bold());
-            println!("  Prefix: {}", paths.version_dir(&name).display());
-            println!("  Binary: {}", paths.version_php_bin(&name).display());
+            let active = paths.active_version()?;
+            let default_v = paths.default_version()?;
+            let mut badges = Vec::new();
+            if active.as_deref() == Some(name.as_str()) {
+                badges.push(style("[active]").green().to_string());
+            }
+            if default_v.as_deref() == Some(name.as_str()) {
+                badges.push(style("[default]").cyan().to_string());
+            }
+            let badge_str = if badges.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", badges.join(" "))
+            };
+            println!(
+                "{} {}{badge_str}",
+                style("PHP").bold(),
+                style(&name).cyan().bold()
+            );
+            let prefix = paths.version_dir(&name);
+            println!("  Prefix:   {}", prefix.display());
+            println!("  Binary:   {}", paths.version_php_bin(&name).display());
+            println!(
+                "  Size:     {}",
+                clean::format_bytes(clean::path_size(&prefix))
+            );
+            if paths.version_fpm_bin(&name).is_file() {
+                let state = if fpm::is_running(&paths, &name) {
+                    style("running").green()
+                } else {
+                    style("stopped").dim()
+                };
+                println!(
+                    "  FPM:      {state} ({})",
+                    paths.version_fpm_sock(&name).display()
+                );
+            }
+            let log_path = paths.logs_dir().join(format!("{name}.log"));
+            if log_path.is_file() {
+                println!("  Log:      {}", log_path.display());
+            }
             if mp.is_file() {
                 let m = InstallManifest::load(&mp)?;
                 println!("  Version:  {}", m.version);
+                println!(
+                    "  Built:    {}",
+                    m.installed_at.format("%Y-%m-%d %H:%M UTC")
+                );
                 if let Some(ref p) = m.profile {
                     println!("  Profile:  {p}");
                 }
@@ -807,9 +925,16 @@ pub fn run() -> Result<()> {
                     let list: Vec<String> = m
                         .extensions
                         .iter()
-                        .map(|e| match &e.version {
-                            Some(v) => format!("{}@{v}", e.name),
-                            None => e.name.clone(),
+                        .map(|e| {
+                            let base = match &e.version {
+                                Some(v) => format!("{}@{v}", e.name),
+                                None => e.name.clone(),
+                            };
+                            if e.enabled {
+                                base
+                            } else {
+                                format!("{base} [disabled]")
+                            }
                         })
                         .collect();
                     println!("  Exts:     {}", list.join(", "));
@@ -855,11 +980,31 @@ pub fn run() -> Result<()> {
                 }
                 PathTarget::Ext => {
                     let name = paths.require_active_or_selected(php.as_deref())?;
+                    let php_config = paths.version_php_config_bin(&name);
+                    if php_config.is_file() {
+                        let out = ProcCommand::new(&php_config)
+                            .arg("--extension-dir")
+                            .output()
+                            .with_context(|| format!("Failed to run {}", php_config.display()))?;
+                        if out.status.success() {
+                            let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                            if !dir.is_empty() {
+                                println!("{dir}");
+                                return Ok(());
+                            }
+                        }
+                    }
                     let php_bin = paths.version_php_bin(&name);
                     let out = ProcCommand::new(&php_bin)
                         .args(["-r", "echo ini_get('extension_dir');"])
                         .output()
                         .with_context(|| format!("Failed to run {}", php_bin.display()))?;
+                    if !out.status.success() {
+                        return Err(anyhow!(
+                            "Failed to determine extension_dir from {}",
+                            php_bin.display()
+                        ));
+                    }
                     println!("{}", String::from_utf8_lossy(&out.stdout).trim());
                     return Ok(());
                 }
@@ -881,6 +1026,25 @@ pub fn run() -> Result<()> {
                     paths.version_bin_dir(&name).display(),
                     paths.version_sbin_dir(&name).display()
                 ));
+            }
+        }
+
+        Commands::Variants => {
+            let default_set: std::collections::BTreeSet<String> = cfg
+                .get_profile(&cfg.default_profile)
+                .map_or_default(|p| p.variants.iter().cloned().collect());
+            println!(
+                "{} (* = enabled in default profile '{}')",
+                style("Available variants").bold(),
+                cfg.default_profile
+            );
+            for v in variants::VARIANTS {
+                let mark = if default_set.contains(v.name) {
+                    style("*").green().bold().to_string()
+                } else {
+                    " ".to_owned()
+                };
+                println!("  {mark} {:<12} {}", v.name, v.description);
             }
         }
 
@@ -984,12 +1148,16 @@ pub fn run() -> Result<()> {
                 }
             }
             ProfileCommands::Show { name } => {
-                let prof = cfg
-                    .get_profile(&name)
-                    .ok_or_else(|| anyhow!("Profile '{name}' not found"))?;
+                let prof = cfg.get_profile(&name).ok_or_else(|| {
+                    let candidates: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
+                    let hint = ui::suggest_closest(&name, &candidates)
+                        .map_or_default(|s| format!(" Did you mean '{s}'?"));
+                    anyhow!("Profile '{name}' not found.{hint}")
+                })?;
                 print!("{}", toml::to_string_pretty(prof)?);
             }
             ProfileCommands::Save { name, from } => {
+                paths::validate_version_name(&name)?;
                 let src = paths.require_active_or_selected(Some(&from))?;
                 let manifest = InstallManifest::load(&paths.version_manifest(&src))?;
                 let mut updated = cfg;
@@ -1033,9 +1201,9 @@ pub fn run() -> Result<()> {
                 let name = paths.require_active_or_selected(version.as_deref())?;
                 fpm::start(&paths, &name)?;
             }
-            FpmCommands::Stop { version } => {
+            FpmCommands::Stop { version, force } => {
                 let name = paths.require_active_or_selected(version.as_deref())?;
-                fpm::stop(&paths, &name)?;
+                fpm::stop(&paths, &name, force)?;
             }
             FpmCommands::Restart { version } => {
                 let name = paths.require_active_or_selected(version.as_deref())?;
@@ -1044,9 +1212,9 @@ pub fn run() -> Result<()> {
             FpmCommands::Status { version, all } => {
                 fpm::status(&paths, version.as_deref(), all)?;
             }
-            FpmCommands::Config { version } => {
+            FpmCommands::Config { version, pool } => {
                 let name = paths.require_active_or_selected(version.as_deref())?;
-                fpm::config(&paths, &name)?;
+                fpm::config(&paths, &name, pool)?;
             }
             FpmCommands::Test { version } => {
                 let name = paths.require_active_or_selected(version.as_deref())?;
@@ -1054,8 +1222,8 @@ pub fn run() -> Result<()> {
             }
         },
 
-        Commands::Doctor { version } => {
-            doctor::run_doctor(&paths, &cfg, version.as_deref())?;
+        Commands::Doctor { version, profile } => {
+            doctor::run_doctor(&paths, &cfg, version.as_deref(), profile.as_deref())?;
         }
 
         Commands::Clean {
@@ -1108,7 +1276,9 @@ fn run_with_version(
     };
 
     let mut cmd = ProcCommand::new(prog);
-    cmd.args(args).env("PATH", new_path);
+    cmd.args(args)
+        .env("PATH", new_path)
+        .env_remove("PHPUP_AUTO_ACTIVE");
     if version_name == "system" {
         cmd.env_remove("PHPUP_ACTIVE");
     } else {
@@ -1118,4 +1288,14 @@ fn run_with_version(
         .status()
         .with_context(|| format!("Failed to execute '{prog}'"))?;
     Ok(status.code().unwrap_or(1))
+}
+
+fn not_installed_err(paths: &PhpUpPaths, spec: &str) -> anyhow::Error {
+    if let Ok(installed) = paths.list_installed_versions() {
+        let names: Vec<&str> = installed.iter().map(|v| v.name.as_str()).collect();
+        if let Some(closest) = ui::suggest_closest(spec, &names) {
+            return anyhow!("PHP version '{spec}' is not installed. Did you mean '{closest}'?");
+        }
+    }
+    anyhow!("PHP version '{spec}' is not installed. Run `phpup install {spec}` to install it.")
 }

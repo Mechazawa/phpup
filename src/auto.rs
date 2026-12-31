@@ -92,7 +92,7 @@ fn inspect_directory(dir: &Path, include_dev: bool) -> Result<Option<ProjectDete
             let c = Constraint::parse(php_spec)?;
             constraints.push(".phpup.toml", c);
         }
-        profile_hint = cfg.profile.clone();
+        profile_hint.clone_from(&cfg.profile);
         for ext_name in &cfg.extensions {
             all_exts.insert(ext_name.clone());
         }
@@ -350,13 +350,18 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
     // Quiet mode (used by the shell `cd` hook) never makes network calls or installs anything.
     if opts.quiet && !opts.install {
         if let Some(m) = local_match {
-            shell::write_env_file_if_requested_with_mode(paths, Some(&m.name), true)?;
+            let already_active = std::env::var("PHPUP_ACTIVE").ok().as_deref()
+                == Some(m.name.as_str())
+                && std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1");
+            if !already_active {
+                shell::write_env_file_if_requested_with_mode(paths, Some(&m.name), true)?;
+            }
         }
         return Ok(());
     }
 
     if opts.check {
-        print_detection_report(paths, &det, local_match);
+        print_detection_report(paths, &installed, &det, local_match);
         return Ok(());
     }
 
@@ -373,16 +378,17 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
             .into_iter()
             .find(|r| !r.version.is_prerelease() && det.constraints.matches(&r.version));
 
-        let should_install_upstream = match (&local_match, upstream) {
-            (None, Some(_)) => true,
-            (Some(local), Some(up)) if opts.latest => {
-                local.version.as_ref().is_none_or(|lv| up.version > *lv)
-            }
-            _ => false,
+        let should_install_upstream = match (local_match, upstream) {
+            (None, Some(up)) => Some(up),
+            (Some(local), Some(up)) if opts.latest => local
+                .version
+                .as_ref()
+                .is_none_or(|lv| up.version > *lv)
+                .then_some(up),
+            _ => None,
         };
 
-        if should_install_upstream {
-            let target_rel = upstream.unwrap();
+        if let Some(target_rel) = should_install_upstream {
             let profile_name = opts.profile.clone().or_else(|| det.profile_hint.clone());
             let mut with_variants: Vec<String> = det.required_variants.iter().cloned().collect();
             let mut without_variants: Vec<String> = Vec::new();
@@ -407,6 +413,11 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
                 force: false,
                 verbose: opts.verbose,
                 refresh: false,
+                no_preflight: false,
+                extra_ini: det
+                    .project_config
+                    .as_ref()
+                    .map_or_default(|c| c.ini.clone()),
                 extra_configure_args: Vec::new(),
             };
 
@@ -421,7 +432,7 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
     }
 
     let Some(name) = chosen_name else {
-        print_detection_report(paths, &det, None);
+        print_detection_report(paths, &installed, &det, None);
         return Err(anyhow!(
             "No installed PHP version matches project constraints. Run `phpup auto --install` to install one."
         ));
@@ -482,8 +493,38 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
     Ok(())
 }
 
+pub fn format_grouped_constraints(constraints: &ConstraintSet) -> Vec<String> {
+    use std::collections::BTreeMap;
+
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for (src, c) in constraints.entries() {
+        let key = c.to_string();
+        if !groups.contains_key(&key) {
+            order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(src.clone());
+    }
+
+    let mut lines = Vec::new();
+    for key in order {
+        let sources = &groups[&key];
+        if sources.len() <= 2 {
+            lines.push(format!("{key}  ({})", sources.join(", ")));
+        } else {
+            let preview = sources[..2].join(", ");
+            lines.push(format!(
+                "{key}  ({} sources, e.g. {preview}, ...)",
+                sources.len()
+            ));
+        }
+    }
+    lines
+}
+
 fn print_detection_report(
     paths: &PhpUpPaths,
+    installed: &[InstalledVersion],
     det: &ProjectDetection,
     local_match: Option<&InstalledVersion>,
 ) {
@@ -496,8 +537,8 @@ fn print_detection_report(
         println!("  PHP req:    (none)");
     } else {
         println!("  PHP req:");
-        for (src, c) in det.constraints.entries() {
-            println!("    - {c}  ({src})");
+        for line in format_grouped_constraints(&det.constraints) {
+            println!("    - {line}");
         }
     }
     if !det.required_variants.is_empty() {
@@ -520,26 +561,27 @@ fn print_detection_report(
                 .join(", ")
         );
     }
-    match local_match {
-        Some(m) => {
-            println!(
-                "  Selected:   {} (installed)",
-                style(&m.name).green().bold()
-            );
-            let (mv, me) = find_missing_extensions(paths, &m.name, det);
-            if !mv.is_empty() || !me.is_empty() {
-                let mut all = mv;
-                all.extend(me);
-                println!("  Missing:    {}", style(all.join(", ")).yellow());
-            } else {
-                println!("  Missing:    none");
-            }
+    if let Some(m) = local_match {
+        println!(
+            "  Selected:   {} (installed)",
+            style(&m.name).green().bold()
+        );
+        let (mv, me) = find_missing_extensions(paths, &m.name, det);
+        if !mv.is_empty() || !me.is_empty() {
+            let mut all = mv;
+            all.extend(me);
+            println!("  Missing:    {}", style(all.join(", ")).yellow());
+        } else {
+            println!("  Missing:    none");
         }
-        None => {
-            println!(
-                "  Selected:   {}",
-                style("none installed (run `phpup auto --install`)").yellow()
-            );
+    } else {
+        println!(
+            "  Selected:   {}",
+            style("none installed (run `phpup auto --install`)").yellow()
+        );
+        if !installed.is_empty() {
+            let names: Vec<&str> = installed.iter().map(|v| v.name.as_str()).collect();
+            println!("  Checked:    {}", names.join(", "));
         }
     }
 }
@@ -663,5 +705,19 @@ mod tests {
         let det = detect_project(tmp.path(), true).unwrap().unwrap();
         assert!(det.constraints.matches(&PhpVersion::new(8, 2, 20)));
         assert!(!det.constraints.matches(&PhpVersion::new(8, 4, 0)));
+    }
+
+    #[test]
+    fn groups_identical_constraints_compactly() {
+        let mut set = ConstraintSet::new();
+        set.push("composer.json", Constraint::parse("^8.2").unwrap());
+        set.push("pkg/a", Constraint::parse(">=8.1").unwrap());
+        set.push("pkg/b", Constraint::parse(">=8.1").unwrap());
+        set.push("pkg/c", Constraint::parse(">=8.1").unwrap());
+
+        let lines = format_grouped_constraints(&set);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "^8.2  (composer.json)");
+        assert_eq!(lines[1], ">=8.1  (3 sources, e.g. pkg/a, pkg/b, ...)");
     }
 }

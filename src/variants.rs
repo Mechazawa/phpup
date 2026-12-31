@@ -662,7 +662,7 @@ pub fn classify_composer_ext(raw_name: &str, php_version: Option<&PhpVersion>) -
                 ComposerExtKind::BuiltinVariant("json")
             }
         }
-        "opcache" | "zend opcache" | "zend-opcache" => {
+        "opcache" | "zend opcache" | "zend-opcache" | "zend_opcache" => {
             if php_version.is_some_and(|v| v >= &PhpVersion::new(8, 5, 0)) {
                 ComposerExtKind::AlwaysBuiltin
             } else {
@@ -678,8 +678,7 @@ pub fn classify_composer_ext(raw_name: &str, php_version: Option<&PhpVersion>) -
             let static_name = VARIANTS
                 .iter()
                 .find(|v| v.name == lower)
-                .map(|v| v.name)
-                .unwrap_or("xml");
+                .map_or("xml", |v| v.name);
             ComposerExtKind::BuiltinVariant(static_name)
         }
         "mysqli" | "mysqlnd" | "pdo_mysql" => ComposerExtKind::BuiltinVariant("mysql"),
@@ -793,7 +792,6 @@ pub fn build_configure_args(
             "debug" => args.push("--enable-debug".to_owned()),
             "dom" => args.push("--enable-dom".to_owned()),
             "editline" if use_editline => args.push("--with-libedit".to_owned()),
-            "editline" => {}
             "exif" => args.push("--enable-exif".to_owned()),
             "ffi" => args.push("--with-ffi".to_owned()),
             "fileinfo" => args.push("--enable-fileinfo".to_owned()),
@@ -947,11 +945,19 @@ pub fn build_configure_args(
             "tokenizer" => args.push("--enable-tokenizer".to_owned()),
             "xml" => {
                 args.push("--with-libxml".to_owned());
-                args.push("--enable-dom".to_owned());
-                args.push("--enable-simplexml".to_owned());
+                if !disabled.contains("dom") {
+                    args.push("--enable-dom".to_owned());
+                }
+                if !disabled.contains("simplexml") {
+                    args.push("--enable-simplexml".to_owned());
+                }
                 args.push("--enable-xml".to_owned());
-                args.push("--enable-xmlreader".to_owned());
-                args.push("--enable-xmlwriter".to_owned());
+                if !disabled.contains("xmlreader") {
+                    args.push("--enable-xmlreader".to_owned());
+                }
+                if !disabled.contains("xmlwriter") {
+                    args.push("--enable-xmlwriter".to_owned());
+                }
             }
             "xmlreader" => args.push("--enable-xmlreader".to_owned()),
             "xmlwriter" => args.push("--enable-xmlwriter".to_owned()),
@@ -1024,9 +1030,9 @@ pub fn parse_configure_help(help_output: &str) -> HashSet<String> {
 
 /// Drop variant-generated flags not present in `./configure --help`, returning `(kept, dropped)`.
 /// Explicit user flags passed via `-- <args>` are always kept verbatim.
-pub fn filter_supported_configure_args(
+pub fn filter_supported_configure_args<S: std::hash::BuildHasher>(
     args: Vec<String>,
-    supported: &HashSet<String>,
+    supported: &HashSet<String, S>,
     explicit_user_args: &[String],
 ) -> (Vec<String>, Vec<String>) {
     if supported.is_empty() {
@@ -1061,13 +1067,13 @@ mod tests {
 
     #[test]
     fn parses_configure_help_and_infers_inverse_flags() {
-        let help = r#"
+        let help = r"
   --enable-cli            Build CLI version of PHP
   --disable-all           Disable all extensions enabled by default
   --with-openssl          Include OpenSSL support
   --with-zip              Include Zip read/write support
   --enable-zts            Enable thread safety
-"#;
+";
         let flags = parse_configure_help(help);
         assert!(flags.contains("--enable-cli"));
         assert!(flags.contains("--disable-cli"));
@@ -1102,6 +1108,7 @@ mod tests {
             os: OsKind::Linux,
             arch: "x86_64".to_owned(),
             brew_prefix: None,
+            brew_opt_entries: std::collections::BTreeMap::new(),
             pkg_manager: crate::platform::PackageManager::Apt,
             multiarch_libdir: Some("lib/x86_64-linux-gnu".to_owned()),
         };
@@ -1178,5 +1185,36 @@ mod tests {
             classify_composer_ext("redis", Some(&v84)),
             ComposerExtKind::ExternalExtension("redis".to_owned())
         );
+    }
+
+    #[test]
+    fn xml_variant_respects_disabled_sub_extensions() {
+        let probe = PlatformProbe {
+            os: OsKind::Linux,
+            arch: "x86_64".to_owned(),
+            brew_prefix: None,
+            brew_opt_entries: std::collections::BTreeMap::new(),
+            pkg_manager: crate::platform::PackageManager::Apt,
+            multiarch_libdir: None,
+        };
+        let enabled: BTreeSet<String> = ["xml"].into_iter().map(str::to_owned).collect();
+        let disabled: BTreeSet<String> = ["dom", "xmlwriter"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let args = build_configure_args(
+            &PhpVersion::new(8, 4, 5),
+            Path::new("/opt/php/8.4.5"),
+            &["cli".to_owned()],
+            &enabled,
+            &disabled,
+            &probe,
+            &[],
+        );
+        assert!(args.contains(&"--with-libxml".to_owned()));
+        assert!(args.contains(&"--enable-xml".to_owned()));
+        assert!(args.contains(&"--enable-simplexml".to_owned()));
+        assert!(!args.contains(&"--enable-dom".to_owned()));
+        assert!(!args.contains(&"--enable-xmlwriter".to_owned()));
     }
 }

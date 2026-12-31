@@ -35,6 +35,10 @@ fn is_pid_running(pid: u32) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+pub fn is_running(paths: &PhpUpPaths, version_name: &str) -> bool {
+    read_pid(paths, version_name).is_some_and(is_pid_running)
+}
+
 pub fn start(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
     let fpm_bin = require_fpm_bin(paths, version_name)?;
     if let Some(pid) = read_pid(paths, version_name) {
@@ -75,15 +79,36 @@ pub fn start(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
     if !status.success() {
         return Err(anyhow!("php-fpm ({version_name}) failed to start"));
     }
-    println!(
-        "{} Started php-fpm for {version_name} (socket: {})",
-        style("✓").green().bold(),
-        paths.version_fpm_sock(version_name).display()
-    );
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut started_pid = None;
+    while Instant::now() < deadline {
+        if let Some(pid) = read_pid(paths, version_name) {
+            if is_pid_running(pid) {
+                started_pid = Some(pid);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    if let Some(pid) = started_pid {
+        println!(
+            "{} Started php-fpm for {version_name} (pid {pid}, socket: {})",
+            style("✓").green().bold(),
+            paths.version_fpm_sock(version_name).display()
+        );
+    } else {
+        println!(
+            "{} Started php-fpm for {version_name} (socket: {})",
+            style("✓").green().bold(),
+            paths.version_fpm_sock(version_name).display()
+        );
+    }
     Ok(())
 }
 
-pub fn stop(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
+pub fn stop(paths: &PhpUpPaths, version_name: &str, force: bool) -> Result<()> {
     let Some(pid) = read_pid(paths, version_name) else {
         let _ = fs::remove_file(paths.version_fpm_sock(version_name));
         println!("php-fpm ({version_name}) is not running.");
@@ -103,11 +128,26 @@ pub fn stop(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
             thread::sleep(Duration::from_millis(50));
         }
         if is_pid_running(pid) {
-            return Err(anyhow!(
-                "php-fpm ({version_name}, pid {pid}) did not exit within 5s"
-            ));
+            if force {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                let kill_deadline = Instant::now() + Duration::from_secs(2);
+                while is_pid_running(pid) && Instant::now() < kill_deadline {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                if is_pid_running(pid) {
+                    return Err(anyhow!(
+                        "php-fpm ({version_name}, pid {pid}) did not exit even after SIGKILL"
+                    ));
+                }
+                println!("Force-stopped php-fpm ({version_name}, pid {pid}).");
+            } else {
+                return Err(anyhow!(
+                    "php-fpm ({version_name}, pid {pid}) did not exit within 5s (retry with `--force` or `kill -9 {pid}`)"
+                ));
+            }
+        } else {
+            println!("Stopped php-fpm ({version_name}, pid {pid}).");
         }
-        println!("Stopped php-fpm ({version_name}, pid {pid}).");
     } else {
         println!("Removed stale PID file for php-fpm ({version_name}).");
     }
@@ -117,7 +157,7 @@ pub fn stop(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
 }
 
 pub fn restart(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
-    stop(paths, version_name)?;
+    stop(paths, version_name, false)?;
     start(paths, version_name)
 }
 
@@ -144,10 +184,16 @@ pub fn status(paths: &PhpUpPaths, version_name: Option<&str>, all: bool) -> Resu
         }
         match read_pid(paths, &name) {
             Some(pid) if is_pid_running(pid) => {
+                let err_log = paths
+                    .version_dir(&name)
+                    .join("var")
+                    .join("log")
+                    .join("php-fpm.log");
                 println!(
-                    "{name:<15} {} (pid {pid}, socket {})",
+                    "{name:<15} {} (pid {pid}, socket: {}, log: {})",
                     style("running").green(),
-                    paths.version_fpm_sock(&name).display()
+                    paths.version_fpm_sock(&name).display(),
+                    err_log.display()
                 );
             }
             _ => {
@@ -158,8 +204,12 @@ pub fn status(paths: &PhpUpPaths, version_name: Option<&str>, all: bool) -> Resu
     Ok(())
 }
 
-pub fn config(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
-    let conf = paths.version_fpm_conf(version_name);
+pub fn config(paths: &PhpUpPaths, version_name: &str, pool: bool) -> Result<()> {
+    let conf = if pool {
+        paths.version_fpm_www_conf(version_name)
+    } else {
+        paths.version_fpm_conf(version_name)
+    };
     ini::open_in_editor(&conf)
 }
 

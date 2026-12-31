@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -82,8 +82,9 @@ impl ExtSpec {
             Some((n, v)) => (n.trim(), Some(v.trim().to_owned())),
             None => (trimmed, None),
         };
+        let cleaned = name.strip_prefix("ext-").unwrap_or(name);
         Ok(Self::Pecl {
-            name: name.to_owned(),
+            name: cleaned.to_owned(),
             version,
         })
     }
@@ -209,6 +210,33 @@ pub fn install_extension(
         .and_then(|m| PhpVersion::from_str(&m.version).ok())
         .unwrap_or_else(|| PhpVersion::new(8, 3, 0));
 
+    // Short-circuit extensions that are permanently compiled into this PHP version.
+    if let ExtSpec::Pecl { name, .. } = &spec {
+        let lower = name.to_ascii_lowercase();
+        if (lower == "json" && target_php_ver >= PhpVersion::new(8, 0, 0))
+            || (matches!(
+                lower.as_str(),
+                "opcache" | "zend opcache" | "zend-opcache" | "zend_opcache"
+            ) && target_php_ver >= PhpVersion::new(8, 5, 0))
+        {
+            eprintln!(
+                "{} Extension '{lower}' is built into PHP {target_php_ver}; nothing to install.",
+                style("✓").green().bold()
+            );
+            let installed = InstalledExtension {
+                name: lower,
+                spec: raw_spec.to_owned(),
+                version: Some(target_php_ver.to_string()),
+                source: "builtin".to_owned(),
+                zend: false,
+                enabled: true,
+                ini_file: None,
+                configure_args: Vec::new(),
+            };
+            return Ok(installed);
+        }
+    }
+
     let work_dir = paths.tmp_dir().join(format!(
         "ext-{}-{}-{}",
         spec.display_name(),
@@ -250,7 +278,11 @@ pub fn install_extension(
         fetched.ext_name = meta.ext_name;
         if meta.is_zend {
             fetched.zend = true;
-            fetched.priority = 90;
+            fetched.priority = if fetched.ext_name == "opcache" {
+                10
+            } else {
+                90
+            };
         }
     }
 
@@ -273,16 +305,12 @@ pub fn install_extension(
     let probe = PlatformProbe::detect();
     let mut env_variants = BTreeSet::new();
     env_variants.insert(fetched.ext_name.to_ascii_lowercase());
-    let env = probe.build_env_for_php(&target_php_ver, &env_variants, &Default::default());
+    let env = probe.build_env_for_php(&target_php_ver, &env_variants, &BTreeMap::default());
 
     let jobs = opts
         .jobs
         .or(cfg.jobs)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(2)
-        })
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, std::num::NonZero::get))
         .max(1);
 
     let compile_res = (|| -> Result<()> {
@@ -368,22 +396,23 @@ pub fn install_extension(
         }
     }
 
-    // Write conf.d ini file
+    // Write or update conf.d ini file, preserving any custom directives on reinstall.
     let conf_d = paths.version_conf_d(version_name);
     fs::create_dir_all(&conf_d)?;
-    let ini_filename = format!("{:02}-{}.ini", fetched.priority, fetched.ext_name);
-    let ini_path = conf_d.join(&ini_filename);
     let directive = if fetched.zend {
         "zend_extension"
     } else {
         "extension"
     };
-    let ini_content = format!("{directive}={}.so\n", fetched.ext_name);
-    fs::write(&ini_path, ini_content)?;
+    let ini_filename =
+        write_or_update_ext_ini(&conf_d, &fetched.ext_name, directive, fetched.priority)?;
 
     // Verify PHP actually loads the freshly enabled module.
     if let Ok(modules) = list_loaded_modules(paths, version_name) {
-        if !modules.contains(&fetched.ext_name.to_ascii_lowercase()) {
+        let lower_ext = fetched.ext_name.to_ascii_lowercase();
+        let present = modules.contains(&lower_ext)
+            || (lower_ext == "opcache" && modules.contains("zend opcache"));
+        if !present {
             eprintln!(
                 "{} extension '{}' was installed, but `php -m` does not list it yet (check {})",
                 style("warning:").yellow().bold(),
@@ -483,11 +512,18 @@ pub fn set_extension_enabled(
                 let target = path.with_file_name(fname.trim_end_matches(".disabled"));
                 fs::rename(&path, &target)?;
                 toggled = true;
-            } else if !enable && fname.ends_with(".ini") {
+            } else if !enable
+                && Path::new(&fname)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ini"))
+            {
                 let target = path.with_file_name(format!("{fname}.disabled"));
                 fs::rename(&path, &target)?;
                 toggled = true;
-            } else if (enable && fname.ends_with(".ini"))
+            } else if (enable
+                && Path::new(&fname)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ini")))
                 || (!enable && fname.ends_with(".ini.disabled"))
             {
                 toggled = true;
@@ -528,8 +564,7 @@ pub fn matches_ext_ini(filename: &str, ext_name: &str) -> bool {
     let base = stripped
         .split_once('-')
         .filter(|(prefix, _)| prefix.chars().all(|c| c.is_ascii_digit()))
-        .map(|(_, rest)| rest)
-        .unwrap_or(stripped);
+        .map_or(stripped, |(_, rest)| rest);
     base.eq_ignore_ascii_case(&lower_ext)
 }
 
@@ -624,33 +659,42 @@ fn fetch_bundled_extension(
 
     let extract_root = work_dir.join("bundled");
     fs::create_dir_all(&extract_root)?;
-    let ext_member = format!("php-{}/ext/{}", target_php, name);
-    let status = Command::new("tar")
+    let ext_member = format!("php-{target_php}/ext/{name}");
+    let out = Command::new("tar")
         .arg("-xf")
         .arg(&tarball)
         .arg("-C")
         .arg(&extract_root)
         .arg(&ext_member)
-        .status()
+        .output()
         .context("Failed to execute tar for bundled extension")?;
-    if !status.success() {
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow!(
-            "Could not extract bundled extension '{name}' from {}",
-            tarball.display()
+            "Could not extract bundled extension '{name}' from {}: {}",
+            tarball.display(),
+            stderr.trim()
         ));
     }
 
     let src_dir = extract_root.join(&ext_member);
+    if !src_dir.is_dir() {
+        return Err(anyhow!(
+            "Bundled extension directory '{}' was not found after extraction",
+            src_dir.display()
+        ));
+    }
     if !cfg.keep_distfiles && cfg.auto_clean {
         let _ = fs::remove_file(&tarball);
     }
 
+    let is_opcache = name.eq_ignore_ascii_case("opcache");
     Ok(FetchedExtension {
         ext_name: name.to_ascii_lowercase(),
         version: Some(target_php.to_string()),
         source_kind: "bundled".to_owned(),
-        zend: name.eq_ignore_ascii_case("opcache"),
-        priority: 20,
+        zend: is_opcache,
+        priority: if is_opcache { 10 } else { 20 },
         src_dir,
     })
 }
@@ -667,13 +711,24 @@ fn fetch_pecl_extension(
         _ => {
             let stable_url = format!("https://pecl.php.net/rest/r/{lower}/stable.txt");
             let resp = client.get(&stable_url).send()?;
-            if !resp.status().is_success() {
-                return Err(anyhow!(
-                    "PECL extension '{name}' not found (HTTP {} at {stable_url})",
-                    resp.status()
-                ));
+            if resp.status().is_success() {
+                resp.text()?.trim().to_owned()
+            } else {
+                let latest_url = format!("https://pecl.php.net/rest/r/{lower}/latest.txt");
+                let latest_resp = client.get(&latest_url).send()?;
+                if !latest_resp.status().is_success() {
+                    return Err(anyhow!(
+                        "PECL extension '{name}' not found (HTTP {} at {stable_url})",
+                        resp.status()
+                    ));
+                }
+                let ver = latest_resp.text()?.trim().to_owned();
+                eprintln!(
+                    "{} No stable PECL release for '{name}'; using latest release {ver}",
+                    style("note:").yellow().bold()
+                );
+                ver
             }
-            resp.text()?.trim().to_owned()
         }
     };
 
@@ -688,7 +743,10 @@ fn fetch_pecl_extension(
     let xml_text = xml_resp.text()?;
     let download_base = extract_xml_tag(&xml_text, "g")
         .ok_or_else(|| anyhow!("Missing <g> download URL in PECL metadata for {name}@{version}"))?;
-    let tgz_url = if download_base.ends_with(".tgz") {
+    let tgz_url = if Path::new(&download_base)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tgz"))
+    {
         download_base
     } else {
         format!("{download_base}.tgz")
@@ -736,7 +794,88 @@ fn fetch_pecl_extension(
 
 #[derive(Debug, Deserialize)]
 struct PackagistResponse {
-    packages: std::collections::HashMap<String, Vec<PackagistRelease>>,
+    packages: std::collections::HashMap<String, Vec<serde_json::Value>>,
+}
+
+/// Expand Composer/Packagist v2 minified package metadata (`MetadataMinifier::expand`).
+/// Each entry inherits missing fields from the previous entry; `"__unset"` removes a field.
+pub fn expand_packagist_minified_releases(raw: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut expanded = Vec::with_capacity(raw.len());
+    let mut state = serde_json::Map::new();
+    for item in raw {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if state.is_empty() {
+            state.clone_from(obj);
+        } else {
+            for (k, v) in obj {
+                if v.as_str() == Some("__unset") {
+                    state.remove(k);
+                } else {
+                    state.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        expanded.push(serde_json::Value::Object(state.clone()));
+    }
+    expanded
+}
+
+/// Write or update an extension's `.ini` file inside `conf_d`, preserving any custom user
+/// directives when reinstalling/upgrading an extension.
+pub fn write_or_update_ext_ini(
+    conf_d: &Path,
+    ext_name: &str,
+    directive: &str,
+    priority: u8,
+) -> Result<String> {
+    let expected_line = format!("{directive}={ext_name}.so");
+    if let Ok(entries) = fs::read_dir(conf_d) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !matches_ext_ini(&fname, ext_name) {
+                continue;
+            }
+            let src_path = entry.path();
+            let active_name = fname.trim_end_matches(".disabled").to_owned();
+            let dest_path = conf_d.join(&active_name);
+            let raw = fs::read_to_string(&src_path).unwrap_or_default();
+            let mut replaced = false;
+            let mut lines: Vec<String> = raw
+                .lines()
+                .map(|line| {
+                    let trimmed = line.trim_start();
+                    if (trimmed.starts_with("extension=")
+                        || trimmed.starts_with("extension ")
+                        || trimmed.starts_with("zend_extension=")
+                        || trimmed.starts_with("zend_extension "))
+                        && !trimmed.starts_with(';')
+                    {
+                        replaced = true;
+                        expected_line.clone()
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect();
+            if !replaced {
+                lines.insert(0, expected_line.clone());
+            }
+            let mut content = lines.join("\n");
+            content.push('\n');
+            fs::write(&dest_path, content)?;
+            if src_path != dest_path {
+                let _ = fs::remove_file(&src_path);
+            }
+            return Ok(active_name);
+        }
+    }
+
+    let ini_filename = format!("{priority:02}-{ext_name}.ini");
+    let ini_path = conf_d.join(&ini_filename);
+    fs::write(&ini_path, format!("{expected_line}\n"))?;
+    Ok(ini_filename)
 }
 
 #[derive(Debug, Deserialize)]
@@ -782,10 +921,14 @@ fn fetch_pie_extension(
         ));
     }
     let body: PackagistResponse = resp.json()?;
-    let releases = body
+    let raw_releases = body
         .packages
         .get(package)
         .ok_or_else(|| anyhow!("Packagist response missing entry for '{package}'"))?;
+    let releases: Vec<PackagistRelease> = expand_packagist_minified_releases(raw_releases)
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect();
 
     let req_constraint = match user_constraint {
         Some(c) => Some(Constraint::parse(c)?),
@@ -794,7 +937,7 @@ fn fetch_pie_extension(
 
     // Pick newest stable release matching target PHP (and optional user constraint).
     let mut candidates: Vec<(PhpVersion, &PackagistRelease)> = Vec::new();
-    for rel in releases {
+    for rel in &releases {
         if rel.pkg_type != "php-ext" && rel.pkg_type != "php-ext-zend" {
             continue;
         }
@@ -968,6 +1111,16 @@ fn default_ext_configure_flags(ext_name: &str, probe: &PlatformProbe) -> Vec<Str
                 flags.push(format!("--with-pdo-pgsql={}", p.display()));
             }
         }
+        "memcached" => {
+            if let Some(p) = probe.brew_formula_prefix("libmemcached") {
+                flags.push(format!("--with-libmemcached-dir={}", p.display()));
+            }
+        }
+        "rdkafka" => {
+            if let Some(p) = probe.brew_formula_prefix("librdkafka") {
+                flags.push(format!("--with-rdkafka={}", p.display()));
+            }
+        }
         _ => {}
     }
     flags
@@ -985,16 +1138,34 @@ pub fn parse_config_m4_metadata(m4_path: &Path) -> Option<M4Metadata> {
 }
 
 pub fn parse_config_m4_text(raw: &str) -> Option<M4Metadata> {
-    // Strip `dnl` comment lines before scanning for PHP_NEW_EXTENSION(...)
+    // Strip `dnl` and `#` comment lines before scanning for PHP_NEW_EXTENSION(...)
     let cleaned: String = raw
         .lines()
-        .filter(|l| !l.trim_start().starts_with("dnl"))
+        .filter(|l| {
+            let t = l.trim_start();
+            !t.starts_with("dnl") && !t.starts_with('#')
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let start = cleaned.find("PHP_NEW_EXTENSION(")?;
     let rest = &cleaned[start + "PHP_NEW_EXTENSION(".len()..];
-    let end = rest.find(')')?;
-    let call_args: Vec<&str> = rest[..end].split(',').collect();
+    // Balanced parenthesis scan so nested subshells/macros do not truncate args early.
+    let mut depth = 1usize;
+    let mut end = None;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let call_args: Vec<&str> = rest[..end?].split(',').collect();
     let raw_name = call_args
         .first()?
         .trim()
@@ -1047,7 +1218,7 @@ pub fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
                 in_target = true;
             }
             Ok(Event::Text(e)) if in_target => {
-                return e.unescape().ok().map(|s| s.into_owned());
+                return e.unescape().ok().map(std::borrow::Cow::into_owned);
             }
             Ok(Event::End(e)) if e.name().as_ref() == tag.as_bytes() => {
                 in_target = false;
@@ -1104,7 +1275,7 @@ mod tests {
 
     #[test]
     fn extracts_pecl_xml_tags() {
-        let xml = r#"<r><p>redis</p><g>https://pecl.php.net/get/redis-6.4.0</g></r>"#;
+        let xml = r"<r><p>redis</p><g>https://pecl.php.net/get/redis-6.4.0</g></r>";
         assert_eq!(
             extract_xml_tag(xml, "g").as_deref(),
             Some("https://pecl.php.net/get/redis-6.4.0")
@@ -1146,5 +1317,70 @@ mod tests {
         let (dir, fname) = find_config_m4_dir(tmp.path()).unwrap();
         assert_eq!(dir, nested);
         assert_eq!(fname, "config9.m4");
+    }
+
+    #[test]
+    fn expands_packagist_minified_metadata() {
+        let raw = vec![
+            serde_json::json!({
+                "name": "xdebug/xdebug",
+                "version": "3.4.0",
+                "type": "php-ext-zend",
+                "require": { "php": ">=8.0" },
+                "dist": { "url": "https://example.invalid/3.4.0.zip" }
+            }),
+            serde_json::json!({
+                "version": "3.3.2",
+                "require": "__unset",
+                "dist": { "url": "https://example.invalid/3.3.2.zip" }
+            }),
+        ];
+        let expanded = expand_packagist_minified_releases(&raw);
+        assert_eq!(expanded.len(), 2);
+        let second: PackagistRelease = serde_json::from_value(expanded[1].clone()).unwrap();
+        assert_eq!(second.version, "3.3.2");
+        assert_eq!(second.pkg_type, "php-ext-zend");
+        assert!(second.require.is_none());
+        assert_eq!(
+            second.dist.unwrap().url,
+            "https://example.invalid/3.3.2.zip"
+        );
+    }
+
+    #[test]
+    fn preserves_custom_ini_directives_and_strips_ext_prefix() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ini_path = tmp.path().join("90-xdebug.ini.disabled");
+        fs::write(
+            &ini_path,
+            "zend_extension=xdebug.so\nxdebug.mode=debug\nxdebug.start_with_request=yes\n",
+        )
+        .unwrap();
+
+        let written = write_or_update_ext_ini(tmp.path(), "xdebug", "zend_extension", 90).unwrap();
+        assert_eq!(written, "90-xdebug.ini");
+        assert!(!ini_path.exists());
+        let body = fs::read_to_string(tmp.path().join(&written)).unwrap();
+        assert!(body.contains("zend_extension=xdebug.so"));
+        assert!(body.contains("xdebug.mode=debug"));
+        assert!(body.contains("xdebug.start_with_request=yes"));
+
+        assert_eq!(
+            ExtSpec::parse("ext-redis@6.1.0").unwrap(),
+            ExtSpec::Pecl {
+                name: "redis".to_owned(),
+                version: Some("6.1.0".to_owned())
+            }
+        );
+
+        let nested_m4 =
+            "# comment\nPHP_NEW_EXTENSION(foo, foo.c $(echo bar.c), $ext_shared,, -DFOO=1,, yes)\n";
+        assert_eq!(
+            parse_config_m4_text(nested_m4),
+            Some(M4Metadata {
+                ext_name: "foo".to_owned(),
+                is_zend: true
+            })
+        );
     }
 }

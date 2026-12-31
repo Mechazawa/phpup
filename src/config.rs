@@ -133,6 +133,24 @@ impl Default for GlobalConfig {
     }
 }
 
+fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+    }
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.toml");
+    let tmp = path.with_file_name(format!(".{filename}.tmp.{}", std::process::id()));
+    fs::write(&tmp, content).with_context(|| format!("Failed to write {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed to rename {} to {}", tmp.display(), path.display())
+    })?;
+    Ok(())
+}
+
 impl GlobalConfig {
     pub fn load(paths: &PhpUpPaths) -> Result<Self> {
         let file = paths.config_file();
@@ -155,7 +173,7 @@ impl GlobalConfig {
         paths.ensure_base_dirs()?;
         let file = paths.config_file();
         let text = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        fs::write(&file, text)
+        atomic_write_file(&file, &text)
             .with_context(|| format!("Failed to write config {}", file.display()))?;
         Ok(())
     }
@@ -270,12 +288,8 @@ impl InstallManifest {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory {}", parent.display()))?;
-        }
         let text = toml::to_string_pretty(self).context("Failed to serialize manifest")?;
-        fs::write(path, text)
+        atomic_write_file(path, &text)
             .with_context(|| format!("Failed to write manifest {}", path.display()))?;
         Ok(())
     }

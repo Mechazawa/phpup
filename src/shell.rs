@@ -45,7 +45,9 @@ pub fn set_default_version(paths: &PhpUpPaths, name: &str) -> Result<()> {
         .with_context(|| format!("Failed to write {}", default_file.display()))?;
 
     // Atomic symlink replacement so concurrent shells/IDEs never observe a dangling `current`.
-    let tmp_link = paths.root().join(".current.tmp");
+    let tmp_link = paths
+        .root()
+        .join(format!(".current.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_link);
     symlink(&target, &tmp_link).with_context(|| {
         format!(
@@ -54,8 +56,10 @@ pub fn set_default_version(paths: &PhpUpPaths, name: &str) -> Result<()> {
             target.display()
         )
     })?;
-    fs::rename(&tmp_link, &current_link)
-        .with_context(|| format!("Failed to replace symlink {}", current_link.display()))?;
+    fs::rename(&tmp_link, &current_link).with_context(|| {
+        let _ = fs::remove_file(&tmp_link);
+        format!("Failed to replace symlink {}", current_link.display())
+    })?;
 
     Ok(())
 }
@@ -195,11 +199,14 @@ pub fn render_init_script(
         ShellKind::Bash => {
             let mut s = format!(
                 r#"export PHPUP_ROOT='{esc_root}'
-export PATH="$PHPUP_ROOT/current/bin:$PHPUP_ROOT/current/sbin:$PATH"
+case ":${{PATH:-}}:" in
+  *":$PHPUP_ROOT/current/bin:"*) ;;
+  *) export PATH="$PHPUP_ROOT/current/bin:$PHPUP_ROOT/current/sbin${{PATH:+:$PATH}}" ;;
+esac
 
 phpup() {{
   case "${{1:-}}" in
-    use|auto|off|default|switch)
+    use|auto|off|default|switch|upgrade|up|uninstall|rm|remove)
       local env_file
       env_file="$(mktemp "${{TMPDIR:-/tmp}}/phpup-env.XXXXXX")" || return 1
       PHPUP_ENV_FILE="$env_file" PHPUP_SHELL=bash command phpup "$@"
@@ -223,7 +230,7 @@ phpup() {{
                     r#"
 __phpup_last_dir=""
 __phpup_auto_hook() {
-  if [ "$PWD" != "$__phpup_last_dir" ]; then
+  if [ "$PWD" != "${__phpup_last_dir:-}" ]; then
     __phpup_last_dir="$PWD"
     phpup auto --quiet >/dev/null 2>&1 || true
   fi
@@ -240,8 +247,12 @@ __phpup_auto_hook
                 s.push_str(
                     r#"
 __phpup_prompt() {
-  if [ -n "${PHPUP_ACTIVE:-}" ]; then
-    printf '[php:%s]' "$PHPUP_ACTIVE"
+  local ver="${PHPUP_ACTIVE:-}"
+  if [ -z "$ver" ] && [ -r "${PHPUP_ROOT:-}/default" ]; then
+    IFS= read -r ver < "$PHPUP_ROOT/default" || true
+  fi
+  if [ -n "$ver" ] && [ "$ver" != "system" ]; then
+    printf '[php:%s]' "$ver"
   fi
 }
 "#,
@@ -252,11 +263,14 @@ __phpup_prompt() {
         ShellKind::Zsh => {
             let mut s = format!(
                 r#"export PHPUP_ROOT='{esc_root}'
-export PATH="$PHPUP_ROOT/current/bin:$PHPUP_ROOT/current/sbin:$PATH"
+case ":${{PATH:-}}:" in
+  *":$PHPUP_ROOT/current/bin:"*) ;;
+  *) export PATH="$PHPUP_ROOT/current/bin:$PHPUP_ROOT/current/sbin${{PATH:+:$PATH}}" ;;
+esac
 
 phpup() {{
   case "${{1:-}}" in
-    use|auto|off|default|switch)
+    use|auto|off|default|switch|upgrade|up|uninstall|rm|remove)
       local env_file
       env_file="$(mktemp "${{TMPDIR:-/tmp}}/phpup-env.XXXXXX")" || return 1
       PHPUP_ENV_FILE="$env_file" PHPUP_SHELL=zsh command phpup "$@"
@@ -276,22 +290,26 @@ phpup() {{
             );
             if auto_hook {
                 s.push_str(
-                    r#"
+                    r"
 autoload -U add-zsh-hook
 __phpup_auto_hook() {
   phpup auto --quiet >/dev/null 2>&1 || true
 }
 add-zsh-hook chpwd __phpup_auto_hook
 __phpup_auto_hook
-"#,
+",
                 );
             }
             if prompt {
                 s.push_str(
                     r#"
 __phpup_prompt() {
-  if [ -n "${PHPUP_ACTIVE:-}" ]; then
-    printf '[php:%s]' "$PHPUP_ACTIVE"
+  local ver="${PHPUP_ACTIVE:-}"
+  if [ -z "$ver" ] && [ -r "${PHPUP_ROOT:-}/default" ]; then
+    IFS= read -r ver < "$PHPUP_ROOT/default" || true
+  fi
+  if [ -n "$ver" ] && [ "$ver" != "system" ]; then
+    printf '[php:%s]' "$ver"
   fi
 }
 "#,
@@ -306,7 +324,7 @@ fish_add_path -p "$PHPUP_ROOT/current/bin" "$PHPUP_ROOT/current/sbin"
 
 function phpup --description 'phpup wrapper with shell PATH switching'
     switch "$argv[1]"
-        case use auto off default switch
+        case use auto off default switch upgrade up uninstall rm remove
             set -l tmpdir /tmp
             if set -q TMPDIR; and test -n "$TMPDIR"
                 set tmpdir "$TMPDIR"
@@ -328,21 +346,27 @@ end
             );
             if auto_hook {
                 s.push_str(
-                    r#"
+                    r"
 function __phpup_auto_hook --on-variable PWD --description 'Auto-switch PHP on directory change'
     status --is-command-substitution; and return
     phpup auto --quiet >/dev/null 2>&1; or true
 end
 __phpup_auto_hook
-"#,
+",
                 );
             }
             if prompt {
                 s.push_str(
                     r#"
 function __phpup_prompt
-    if set -q PHPUP_ACTIVE
-        printf '[php:%s]' "$PHPUP_ACTIVE"
+    set -l ver ""
+    if set -q PHPUP_ACTIVE; and test -n "$PHPUP_ACTIVE"
+        set ver "$PHPUP_ACTIVE"
+    else if test -r "$PHPUP_ROOT/default"
+        read -l ver < "$PHPUP_ROOT/default"
+    end
+    if test -n "$ver"; and test "$ver" != "system"
+        printf '[php:%s]' "$ver"
     end
 end
 "#,
@@ -386,9 +410,14 @@ mod tests {
         for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
             let script = render_init_script(&paths, shell, true, true);
             assert!(script.contains("PHPUP_ENV_FILE"));
+            assert!(script.contains("upgrade"));
+            assert!(script.contains("uninstall"));
             assert!(script.contains("__phpup_auto_hook"));
             assert!(script.contains("__phpup_prompt"));
+            assert!(script.contains("/default"));
         }
+        let bash = render_init_script(&paths, ShellKind::Bash, true, true);
+        assert!(bash.contains("case \":${PATH:-}:\" in"));
         let fish = render_init_script(&paths, ShellKind::Fish, true, true);
         assert!(fish.contains("set -l tmpdir /tmp"));
     }

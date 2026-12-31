@@ -6,6 +6,8 @@ description = "A fast, declarative PHP version and extension manager for macOS a
 license = "MIT"
 repository = "https://github.com/Mechazawa/phpup"
 readme = "README.md"
+keywords = ["php", "version-manager", "cli", "composer", "pecl"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1"
@@ -13,6 +15,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 console = "0.15"
+ctrlc = { version = "3", features = ["termination"] }
 hex = "0.4"
 indicatif = "0.17"
 quick-xml = "0.37"
@@ -28,3 +31,22 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+too_many_lines = "allow"
+module_name_repetitions = "allow"
+struct_excessive_bools = "allow"
+fn_params_excessive_bools = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"

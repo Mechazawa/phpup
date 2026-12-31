@@ -3,13 +3,50 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use console::{style, Term};
 use indicatif::{ProgressBar, ProgressStyle};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SIGNAL_INIT: OnceLock<()> = OnceLock::new();
+
+struct SharedState {
+    log: fs::File,
+    tail: VecDeque<String>,
+    errors: Vec<String>,
+    compiled_count: u64,
+    install_count: u64,
+}
+
+/// Install a process-wide Ctrl+C / SIGTERM handler so long builds and downloads clean up
+/// temp files, kill active subprocesses, and restore the terminal cursor cleanly.
+/// A second signal exits immediately with code 130.
+pub fn install_signal_handler() {
+    SIGNAL_INIT.get_or_init(|| {
+        let _ = ctrlc::set_handler(|| {
+            let count = INTERRUPT_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+            INTERRUPTED.store(true, Ordering::SeqCst);
+            if count >= 2 {
+                restore_cursor();
+                std::process::exit(130);
+            }
+        });
+    });
+}
+
+pub fn is_interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
+pub fn restore_cursor() {
+    let _ = Term::stderr().show_cursor();
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressMode {
@@ -49,23 +86,20 @@ pub fn with_spinner<T>(msg: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
 
     let result = f();
     let elapsed = start.elapsed();
-    match &result {
-        Ok(_) => {
-            pb.finish_and_clear();
-            eprintln!(
-                "{} {msg} ({})",
-                style("✓").green().bold(),
-                format_duration(elapsed)
-            );
-        }
-        Err(_) => {
-            pb.finish_and_clear();
-            eprintln!(
-                "{} {msg} failed ({})",
-                style("✗").red().bold(),
-                format_duration(elapsed)
-            );
-        }
+    if result.is_ok() {
+        pb.finish_and_clear();
+        eprintln!(
+            "{} {msg} ({})",
+            style("✓").green().bold(),
+            format_duration(elapsed)
+        );
+    } else {
+        pb.finish_and_clear();
+        eprintln!(
+            "{} {msg} failed ({})",
+            style("✗").red().bold(),
+            format_duration(elapsed)
+        );
     }
     result
 }
@@ -99,28 +133,26 @@ pub fn run_command_with_progress(
     let start = Instant::now();
 
     let pb = if is_tty {
-        let bar = match mode {
-            ProgressMode::Make {
-                total_targets: Some(total),
-            } => {
-                let b = ProgressBar::new(total);
-                b.set_style(
-                    ProgressStyle::with_template(
-                        "{spinner:.cyan} [{elapsed_precise}] [{bar:28.cyan/blue}] {pos}/{len}  {msg}",
-                    )
-                    .unwrap_or_else(|_| ProgressStyle::default_bar())
-                    .progress_chars("=> "),
-                );
-                b
-            }
-            _ => {
-                let b = ProgressBar::new_spinner();
-                b.set_style(
-                    ProgressStyle::with_template("{spinner:.cyan} [{elapsed_precise}] {msg}")
-                        .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-                );
-                b
-            }
+        let bar = if let ProgressMode::Make {
+            total_targets: Some(total),
+        } = mode
+        {
+            let b = ProgressBar::new(total);
+            b.set_style(
+                ProgressStyle::with_template(
+                    "{spinner:.cyan} [{elapsed_precise}] [{bar:28.cyan/blue}] {pos}/{len}  {msg}",
+                )
+                .unwrap_or_else(|_| ProgressStyle::default_bar())
+                .progress_chars("=> "),
+            );
+            b
+        } else {
+            let b = ProgressBar::new_spinner();
+            b.set_style(
+                ProgressStyle::with_template("{spinner:.cyan} [{elapsed_precise}] {msg}")
+                    .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+            );
+            b
         };
         bar.set_message(title.to_owned());
         bar.enable_steady_tick(Duration::from_millis(80));
@@ -143,14 +175,6 @@ pub fn run_command_with_progress(
         .take()
         .ok_or_else(|| anyhow!("Failed to capture stderr for '{title}'"))?;
 
-    struct SharedState {
-        log: fs::File,
-        tail: VecDeque<String>,
-        errors: Vec<String>,
-        compiled_count: u64,
-        install_count: u64,
-    }
-
     let state = Mutex::new(SharedState {
         log: log_file,
         tail: VecDeque::with_capacity(40),
@@ -164,14 +188,16 @@ pub fn run_command_with_progress(
             eprintln!("{line}");
         }
 
-        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = writeln!(guard.log, "{line}");
         if guard.tail.len() >= 40 {
             guard.tail.pop_front();
         }
         guard.tail.push_back(line.clone());
 
-        if is_error_line(&line) && guard.errors.len() < 15 {
+        if is_error_line(&line) && guard.errors.len() < 15 && !guard.errors.contains(&line) {
             guard.errors.push(line.clone());
         }
 
@@ -213,7 +239,8 @@ pub fn run_command_with_progress(
         }
     };
 
-    thread::scope(|s| {
+    let mut was_interrupted = false;
+    let status = thread::scope(|s| {
         let out_handle = s.spawn(|| {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
@@ -226,14 +253,36 @@ pub fn run_command_with_progress(
                 handle_line(line);
             }
         });
+        let wait_res = loop {
+            if is_interrupted() {
+                was_interrupted = true;
+                let _ = child.kill();
+                break child.wait();
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(e) => break Err(e),
+            }
+        };
         let _ = out_handle.join();
         let _ = err_handle.join();
+        wait_res
     });
 
-    let status = child
-        .wait()
-        .with_context(|| format!("Failed waiting for '{title}'"))?;
+    let status = status.with_context(|| format!("Failed waiting for '{title}'"))?;
     let elapsed = start.elapsed();
+
+    if was_interrupted {
+        pb.finish_and_clear();
+        restore_cursor();
+        eprintln!(
+            "{} {title} interrupted ({})",
+            style("✗").yellow().bold(),
+            format_duration(elapsed)
+        );
+        return Err(anyhow!("{title} interrupted by signal"));
+    }
 
     if status.success() {
         pb.finish_and_clear();
@@ -250,12 +299,25 @@ pub fn run_command_with_progress(
             style("✗").red().bold(),
             format_duration(elapsed)
         );
-        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !guard.errors.is_empty() {
             eprintln!("{}", style("--- detected errors ---").red().bold());
             for err in &guard.errors {
                 eprintln!("  {err}");
             }
+        }
+        if mode == ProgressMode::Configure
+            && guard
+                .errors
+                .iter()
+                .any(|e| e.to_ascii_lowercase().contains("configure: error:"))
+        {
+            eprintln!(
+                "{} run `phpup doctor` to check missing libraries and get an install command",
+                style("hint:").yellow().bold()
+            );
         }
         if !guard.tail.is_empty() {
             eprintln!("{}", style("--- last 30 lines ---").dim());
@@ -314,6 +376,25 @@ pub fn extract_compile_unit(line: &str) -> Option<String> {
         return None;
     }
 
+    // Detect link steps (`--mode=link` / `LD `) so the progress bar stays informative while linking.
+    if trimmed.contains("--mode=link") || trimmed.starts_with("LD ") {
+        let mut iter = trimmed.split_whitespace();
+        while let Some(tok) = iter.next() {
+            if tok == "-o" {
+                if let Some(target) = iter.next() {
+                    let clean = target.trim_matches(['"', '\'', ';', ',']);
+                    let name = Path::new(clean)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(clean);
+                    if !name.is_empty() {
+                        return Some(format!("linking {name}"));
+                    }
+                }
+            }
+        }
+    }
+
     // Only examine lines that look like compiler / libtool invocations.
     let looks_like_compile = trimmed.contains("-c ")
         || trimmed.contains("libtool")
@@ -326,9 +407,12 @@ pub fn extract_compile_unit(line: &str) -> Option<String> {
 
     for token in trimmed.split_whitespace().rev() {
         let clean = token.trim_matches(['"', '\'', ';', ',']);
-        if (clean.ends_with(".c") || clean.ends_with(".cpp") || clean.ends_with(".cc"))
-            && !clean.starts_with('-')
-        {
+        let is_source = Path::new(clean).extension().is_some_and(|e| {
+            e.eq_ignore_ascii_case("c")
+                || e.eq_ignore_ascii_case("cpp")
+                || e.eq_ignore_ascii_case("cc")
+        });
+        if is_source && !clean.starts_with('-') {
             // Shorten absolute build dir prefixes if present (prefer ext/..., Zend/..., main/..., sapi/...).
             for marker in ["ext/", "Zend/", "main/", "sapi/", "TSRM/"] {
                 if let Some(idx) = clean.find(marker) {
@@ -387,7 +471,11 @@ pub fn estimate_make_targets(src_dir: &Path) -> Option<u64> {
         }
         let count = rhs
             .split_whitespace()
-            .filter(|tok| tok.ends_with(".lo") || tok.ends_with(".o"))
+            .filter(|tok| {
+                Path::new(tok)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lo") || e.eq_ignore_ascii_case("o"))
+            })
             .count() as u64;
         total += count;
     }
@@ -461,19 +549,24 @@ mod tests {
             extract_install_status("Installing PHP CLI binary: /opt/php/bin/").as_deref(),
             Some("Installing PHP CLI binary: /opt/php/bin/")
         );
+        let link_line = "/bin/sh libtool --mode=link cc -o sapi/cli/php main/main.lo";
+        assert_eq!(
+            extract_compile_unit(link_line).as_deref(),
+            Some("linking php")
+        );
     }
 
     #[test]
     fn estimates_make_targets_with_continuations() {
         let tmp = TempDir::new().unwrap();
-        let makefile = r#"
+        let makefile = r"
 PHP_GLOBAL_OBJS = Zend/zend_alloc.lo \
     main/main.lo \
     ext/json/json.lo
 PHP_CLI_OBJS = sapi/cli/php_cli.lo sapi/cli/php_http_parser.lo
 shared_objects_redis = redis.lo redis_cluster.lo
 OTHER_VAR = ignore_me.lo
-"#;
+";
         fs::write(tmp.path().join("Makefile"), makefile).unwrap();
         assert_eq!(estimate_make_targets(tmp.path()), Some(7));
     }

@@ -1,36 +1,60 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # phpup
 
 A fast, declarative PHP version and extension manager written in Rust for **macOS** and **Linux**.
 
-Built from scratch to solve the pain points of `phpbrew`:
+Built from scratch to replace `phpbrew` without its sharpest edges:
 
 - **Zero PHP bootstrap**: written in Rust, so new PHP major/minor releases (8.4, 8.5, 8.6, 9+) never break version switching with deprecation warnings on stdout.
-- **Zero manual flag soup on macOS & Linux**: automatically detects Homebrew (Apple Silicon `/opt/homebrew` and Intel `/usr/local`), keg-only formulas (`openssl@3` / `openssl@1.1`, `icu4c`, `libiconv`, `bzip2`, `zlib`, `libxml2`, `curl`, `libpq`, `readline`, etc.), `CXXFLAGS=-std=c++17` for ICU 75+, Linux `pkg-config`, and multiarch library paths.
-- **Forward-compatible `./configure`**: probes the extracted PHP version's `./configure --help` and automatically skips removed/always-enabled flags (like `--enable-json` in PHP 8.0+ or `--enable-opcache` in PHP 8.5+) while keeping explicit user flags.
-- **Declarative manifests & easy upgrades**: every installation saves `~/.phpup/versions/<name>/manifest.toml` recording its variants, SAPIs, configure overrides, external extensions, and user `php.ini` overrides — so `phpup upgrade 8.4` reproduces your entire setup cleanly.
-- **Smart `phpup auto`**: walks up from the current directory looking for `.phpup.toml`, `.php-version`, `.phpbrewrc`, `.tool-versions`, `composer.lock`, and `composer.json`, intersects all PHP constraints, picks the newest compatible installed version, and checks required `ext-*` extensions.
-- **Automatic cleanup & single-pass builds**: compiles CLI + FPM in a single pass inside a staging directory (`~/.phpup/tmp/`) that is automatically deleted once the install passes its smoke test.
+- **Zero manual flag soup on macOS & Linux**: automatically detects Homebrew (Apple Silicon `/opt/homebrew`, Intel `/usr/local`, and versioned keg-only formulas like `icu4c@77`), `openssl@3` (PHP 8.1+) vs `openssl@1.1` (PHP 7.4/8.0), `CXXFLAGS=-std=c++17` for ICU 75+, `jpeg-turbo`, `gettext`, Linux `pkg-config`, and multiarch library paths.
+- **Forward-compatible `./configure`**: inspects the extracted PHP version's `./configure --help` and automatically skips removed or always-enabled flags (like `--enable-json` in PHP 8.0+ or `--enable-opcache` in PHP 8.5+) while keeping explicit user flags.
+- **Live progress UI (never tail a log file)**: streams `stdout` and `stderr` concurrently to a build log while rendering a determinate `make` progress bar (parsed from generated `Makefile` object lists), live `./configure` and `make install` spinners, error highlights on failure, and clean non-TTY output in CI.
+- **Atomic rebuilds & graceful `Ctrl+C` cleanup**: compiles CLI + FPM in a single pass inside `~/.phpup/tmp/` (auto-deleted on success). `--force` rebuilds only swap aside the previous install right before `make install` and restore it if anything fails. Pressing `Ctrl+C` stops the active child process, restores your cursor, and cleans up temp files.
+- **Declarative manifests & easy upgrades**: every installation saves `~/.phpup/versions/<name>/manifest.toml` recording variants, SAPIs, configure overrides, external extensions, and user `php.ini` overrides — so `phpup upgrade 8.4` reproduces your full setup cleanly.
+- **Smart `phpup auto`**: walks up from the current directory across `.phpup.toml`, `.php-version`, `.phpbrewrc`, `.tool-versions`, `composer.lock`, and `composer.json`, intersects all PHP constraints, prefers a compatible install that already has required extensions, and automatically reverts when you `cd` out of a project.
 
 > **v1 scope**: PHP **7.4+** (dynamically discovers PHP 7, 8, 9+ from `php.net`), **CLI and FPM SAPIs**.
 
 ---
 
-## Build from Source
+## Installation
+
+### Prebuilt Binary (macOS & Linux)
 
 ```bash
-cargo build --release
+curl -fsSL https://raw.githubusercontent.com/Mechazawa/phpup/master/install.sh | sh
+```
+
+Override defaults with `PHPUP_VERSION=v0.1.0` or `PHPUP_INSTALL_DIR=/usr/local/bin`. Archives and `SHA256SUMS.txt` are published on GitHub Releases for:
+- `aarch64-apple-darwin` (Apple Silicon)
+- `x86_64-apple-darwin` (Intel macOS)
+- `x86_64-unknown-linux-gnu` (Linux x86_64)
+
+### Build from Source
+
+```bash
+cargo build --release --locked
 cp target/release/phpup ~/.local/bin/phpup
 ```
 
-Verify required system build tools & libraries for the default profile:
+---
+
+## Quickstart
 
 ```bash
+# 1. Verify build tools & system libraries (prints a single brew/apt/dnf/pacman/apk command if anything is missing)
 phpup doctor
-```
 
-`phpup doctor` detects your package manager (`brew`, `apt`, `dnf`, `pacman`, `apk`) and prints a single install command for any missing packages.
+# 2. Enable shell integration (choose bash, zsh, or fish)
+eval "$(phpup init zsh --auto --prompt)"
+
+# 3. Install PHP 8.4 with CLI + FPM and set it as your global default
+phpup install 8.4
+phpup default 8.4
+
+# 4. Inside any Composer project, detect & activate (or install if missing)
+phpup auto --check
+phpup auto --install
+```
 
 ---
 
@@ -49,9 +73,9 @@ eval "$(phpup init bash --auto --prompt)"
 phpup init fish --auto --prompt | source
 ```
 
-- `--auto` enables an offline directory-change hook calling `phpup auto --quiet`.
-- `--prompt` adds a `__phpup_prompt` helper that prints `[php:<version>]`.
-- Shell switching uses a `PHPUP_ENV_FILE` temp-file handoff rather than `eval`ing command stdout, so progress output and warnings never break your shell.
+- `--auto` registers an offline directory-change hook calling `phpup auto --quiet` (automatically reverts to your global default when leaving a project; manual `phpup use` overrides it).
+- `--prompt` adds a `__phpup_prompt` helper that prints `[php:<version>]` (falls back to reading `$PHPUP_ROOT/default` with zero subprocesses when `PHPUP_ACTIVE` is unset).
+- Shell switching uses a `PHPUP_ENV_FILE` temp-file handoff rather than `eval`ing stdout, so build output and warnings can never corrupt your shell.
 - `~/.phpup/current` is maintained as an atomic symlink to your global default version for IDEs and scripts.
 
 Tab completions:
@@ -61,6 +85,48 @@ phpup completions zsh > ~/.zfunc/_phpup
 phpup completions bash > /etc/bash_completion.d/phpup
 phpup completions fish > ~/.config/fish/completions/phpup.fish
 ```
+
+---
+
+## Directory Layout
+
+```text
+~/.phpup/
+├── config.toml              # Global settings & reusable build profiles
+├── default                  # Global default version name
+├── current -> versions/...  # Atomic symlink to default version for IDEs/scripts
+├── versions/
+│   └── 8.4.5/
+│       ├── manifest.toml    # Variants, SAPIs, extensions, configure overrides, user INI
+│       ├── bin/             # php, phpize, php-config, ...
+│       ├── sbin/            # php-fpm
+│       ├── etc/             # php.ini, php-fpm.conf, conf.d/99-phpup-user.ini
+│       └── var/             # run/ (pid, sock) and log/
+├── cache/
+│   ├── releases.json        # Cached php.net metadata (auto-refreshed)
+│   └── distfiles/           # Cached tarballs (only kept when keep_distfiles = true)
+├── logs/                    # Full build logs for PHP and extensions
+└── tmp/                     # Ephemeral staging dirs (auto-cleaned on exit/Ctrl+C)
+```
+
+Override the root directory anytime via `PHPUP_ROOT`.
+
+---
+
+## `phpbrew` → `phpup` Cheat Sheet
+
+| `phpbrew` | `phpup` |
+|---|---|
+| `phpbrew install 8.4 +default +intl -- --with-...` | `phpup install 8.4 --with intl -- --with-...` |
+| `phpbrew use 8.4.5` | `phpup use 8.4` |
+| `phpbrew switch 8.4.5` | `phpup default 8.4` |
+| `phpbrew off` | `phpup off` |
+| `phpbrew each php -v` | `phpup exec --all -- php -v` |
+| `phpbrew ext install redis` | `phpup ext install redis` (or PIE `xdebug/xdebug`) |
+| `phpbrew known --update` | `phpup list-remote --refresh` (auto-refreshes when stale) |
+| *(manual rebuild from scratch)* | `phpup upgrade 8.4` |
+| *(`.phpbrewrc` only)* | `phpup auto [--install] [--latest] [--check]` |
+| `phpbrew clean --all` | `phpup clean --all` |
 
 ---
 
@@ -74,9 +140,12 @@ phpup install 8.4 --with intl,gd --without pear       # comma-separated or repea
 phpup install 8.4 --ext redis,xdebug/xdebug           # install PECL or PIE extensions right after build
 phpup install 8.4 --name 8.4-zts --with zts           # custom install name
 phpup install 8.4 --from 8.3                          # clone config, exts & ini from an existing install
-phpup install 8.4 --dry-run                           # inspect resolved flags & env without building
+phpup install 8.4 --dry-run                           # inspect resolved flags, env & missing deps without building
+phpup install 8.4 --no-preflight                      # bypass upfront tool/library dependency check
 phpup install github:php/php-src@master --name nightly
 phpup install 8.4.5 -- --enable-dtrace                # pass raw flags verbatim to ./configure
+
+phpup variants                                        # list built-in variants and default profile selection
 
 phpup upgrade 8.4                                     # rebuild latest 8.4.x from saved manifest.toml
 phpup upgrade --all --keep-old                        # upgrade all installs and keep previous patches
@@ -118,19 +187,19 @@ phpup which [php|php-fpm|phpize|php-config]
 ### Extensions (PECL, PIE, GitHub, Bundled & Local)
 
 ```bash
-phpup ext list [version]
+phpup ext list [version]                       # also highlights missing extensions for current project
 phpup ext install redis                        # PECL latest stable
 phpup ext install xdebug@3.4.0                 # PECL pinned version
 phpup ext install xdebug/xdebug                # PIE via Packagist (auto-picks PHP-compatible version)
-phpup ext install github:phpredis/phpredis@6.1.0
+phpup ext install github:phpredis/phpredis     # defaults to HEAD; or pin @tag/@branch
 phpup ext install intl                         # lazily extracts only ext/intl from PHP tarball
-phpup ext uninstall redis
+phpup ext uninstall redis                      # removes .ini, .so, and manifest entry
 phpup ext enable xdebug
 phpup ext disable xdebug
 phpup ext config xdebug
 ```
 
-Extensions compile against the installed version's `bin/phpize` and `bin/php-config` in a temporary directory that is deleted immediately afterward — no permanent PHP build tree required. Every install/uninstall/toggle updates `manifest.toml`.
+Extensions compile against the installed version's `bin/phpize` and `bin/php-config` in a temporary directory that is deleted immediately afterward — no permanent PHP build tree required. `PHP_NEW_EXTENSION(...)` in `config*.m4` (including `config0.m4`..`config9.m4`) is parsed with balanced parenthesis matching to detect true module names and Zend extensions, Packagist `/p2/` minified metadata is expanded cleanly, and custom directives in extension `.ini` files are preserved on reinstall.
 
 ### Configuration, Profiles & `php.ini`
 
@@ -153,13 +222,13 @@ phpup ini set memory_limit 512M      # writes conf.d/99-phpup-user.ini and saves
 
 ```bash
 phpup fpm start [version]
-phpup fpm stop [version]
+phpup fpm stop [version] [--force]
 phpup fpm restart [version]
 phpup fpm status [--all]
-phpup fpm config [version]
+phpup fpm config [version] [--pool]
 phpup fpm test [version]
 
-phpup doctor [version]
+phpup doctor [version | --profile <name>]
 phpup clean --dry-run
 phpup clean --all                    # clean tmp/, cache/distfiles/, logs/, and releases cache
 ```
@@ -201,13 +270,11 @@ extensions = ["redis"]
 
 ---
 
-## CI / Self-Hosted Runners
+## CI & Releases
 
-This repository is configured for Mechazawa's private homelab ARC self-hosted runners (`runs-on: home-k8s`, image `ghcr.io/mechazawa/arc-runner-rust:latest`):
-
-- [.github/workflows/ci.yml](.github/workflows/ci.yml): runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --all-targets --locked`, and `cargo build --release --locked` on `home-k8s` (with `/cache/cargo` and `/cache/target` caching when mounted).
-- [.github/workflows/release.yml](.github/workflows/release.yml): builds Linux release archives on `home-k8s` and macOS (`aarch64` / `x86_64`) archives on `macos-latest` when a `v*` tag is pushed.
+- [.github/workflows/ci.yml](.github/workflows/ci.yml): runs on `runs-on: home-k8s` (`ghcr.io/mechazawa/arc-runner-rust:latest`) enforcing `sh -n install.sh`, `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings` (with `forbid(unsafe_code)` + `clippy::pedantic`), `cargo test --all-targets --locked`, and `cargo build --release --locked`.
+- [.github/workflows/release.yml](.github/workflows/release.yml): triggered on `v*` tags; builds Linux (`x86_64`) on `home-k8s` and macOS (`aarch64`/`x86_64`) on `macos-latest`, packages `phpup`, `README.md`, and `LICENSE` with `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).

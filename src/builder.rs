@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,14 +13,16 @@ use console::style;
 
 use crate::config::{BuildProfile, GlobalConfig, InstallManifest, SourceInfo};
 use crate::ext::{self, ExtInstallOptions};
+use crate::fpm;
 use crate::ini;
-use crate::paths::PhpUpPaths;
-use crate::platform::PlatformProbe;
+use crate::paths::{self, PhpUpPaths};
+use crate::platform::{OsKind, PackageManager, PlatformProbe};
 use crate::releases::{self, ResolvedSpec};
+use crate::shell;
 use crate::ui::{self, ProgressMode};
 use crate::variants::{self, normalize_variant_name};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
     pub spec: Option<String>,
     pub profile: Option<String>,
@@ -36,7 +39,29 @@ pub struct InstallOptions {
     pub force: bool,
     pub verbose: bool,
     pub refresh: bool,
+    pub no_preflight: bool,
+    pub extra_ini: BTreeMap<String, String>,
     pub extra_configure_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedExtension {
+    pub spec: String,
+    pub configure_args: Vec<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PreflightReport {
+    pub missing_tools: Vec<String>,
+    pub missing_variants: Vec<(String, Vec<String>)>,
+    pub install_packages: Vec<String>,
+}
+
+impl PreflightReport {
+    pub fn is_ok(&self) -> bool {
+        self.missing_tools.is_empty() && self.missing_variants.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -48,9 +73,12 @@ pub struct BuildPlan {
     pub sapis: Vec<String>,
     pub enabled_variants: BTreeSet<String>,
     pub disabled_variants: BTreeSet<String>,
-    pub extensions: Vec<String>,
+    pub extensions: Vec<PlannedExtension>,
     pub ini: BTreeMap<String, String>,
-    pub env: BTreeMap<String, String>,
+    /// User-declared env overrides persisted to `manifest.toml`.
+    pub user_env: BTreeMap<String, String>,
+    /// Computed host/Homebrew build env passed to configure/make (never persisted to manifest).
+    pub build_env: BTreeMap<String, String>,
     pub configure_args: Vec<String>,
     pub extra_user_args: Vec<String>,
     pub production_ini: bool,
@@ -61,11 +89,7 @@ pub struct BuildPlan {
 pub fn default_jobs(cfg: &GlobalConfig, explicit: Option<usize>) -> usize {
     explicit
         .or(cfg.jobs)
-        .unwrap_or_else(|| {
-            thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(2)
-        })
+        .unwrap_or_else(|| thread::available_parallelism().map_or(2, std::num::NonZero::get))
         .max(1)
 }
 
@@ -74,20 +98,31 @@ pub fn resolve_base_profile(
     cfg: &GlobalConfig,
     profile_flag: Option<&str>,
     from_flag: Option<&str>,
-) -> Result<(Option<String>, BuildProfile)> {
+) -> Result<(Option<String>, BuildProfile, Vec<PlannedExtension>)> {
     if let Some(from) = from_flag {
         let from_path = Path::new(from);
         if from_path.is_file() {
             let text = fs::read_to_string(from_path)
                 .with_context(|| format!("Failed to read {}", from_path.display()))?;
             if let Ok(manifest) = toml::from_str::<InstallManifest>(&text) {
+                let planned_exts = planned_exts_from_manifest(&manifest);
                 return Ok((
                     Some(format!("from:{}", manifest.name)),
                     manifest.to_profile(),
+                    planned_exts,
                 ));
             }
             if let Ok(profile) = toml::from_str::<BuildProfile>(&text) {
-                return Ok((Some(from.to_owned()), profile));
+                let planned_exts = profile
+                    .extensions
+                    .iter()
+                    .map(|s| PlannedExtension {
+                        spec: s.clone(),
+                        configure_args: Vec::new(),
+                        enabled: true,
+                    })
+                    .collect();
+                return Ok((Some(from.to_owned()), profile, planned_exts));
             }
             return Err(anyhow!(
                 "Could not parse {} as a phpup manifest or profile TOML",
@@ -106,17 +141,46 @@ pub fn resolve_base_profile(
             ));
         }
         let manifest = InstallManifest::load(&manifest_path)?;
-        return Ok((Some(format!("from:{resolved}")), manifest.to_profile()));
+        let planned_exts = planned_exts_from_manifest(&manifest);
+        return Ok((
+            Some(format!("from:{resolved}")),
+            manifest.to_profile(),
+            planned_exts,
+        ));
     }
 
     let name = profile_flag.unwrap_or(cfg.default_profile.as_str());
     let profile = cfg.get_profile(name).cloned().ok_or_else(|| {
+        let candidates: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
+        let hint = ui::suggest_closest(name, &candidates)
+            .map_or_default(|s| format!(" Did you mean '{s}'?"));
         anyhow!(
-            "Profile '{name}' not found in {}",
+            "Profile '{name}' not found in {}.{hint}",
             paths.config_file().display()
         )
     })?;
-    Ok((Some(name.to_owned()), profile))
+    let planned_exts = profile
+        .extensions
+        .iter()
+        .map(|s| PlannedExtension {
+            spec: s.clone(),
+            configure_args: Vec::new(),
+            enabled: true,
+        })
+        .collect();
+    Ok((Some(name.to_owned()), profile, planned_exts))
+}
+
+fn planned_exts_from_manifest(manifest: &InstallManifest) -> Vec<PlannedExtension> {
+    manifest
+        .extensions
+        .iter()
+        .map(|e| PlannedExtension {
+            spec: e.spec.clone(),
+            configure_args: e.configure_args.clone(),
+            enabled: e.enabled,
+        })
+        .collect()
 }
 
 pub fn prepare_build_plan(
@@ -124,7 +188,7 @@ pub fn prepare_build_plan(
     cfg: &GlobalConfig,
     opts: &InstallOptions,
 ) -> Result<BuildPlan> {
-    let (profile_name, base) =
+    let (profile_name, mut base, mut extensions) =
         resolve_base_profile(paths, cfg, opts.profile.as_deref(), opts.from.as_deref())?;
 
     let inferred_spec = match (&opts.spec, &opts.from) {
@@ -159,6 +223,7 @@ pub fn prepare_build_plan(
         .name
         .clone()
         .unwrap_or_else(|| resolved.default_name.clone());
+    paths::validate_version_name(&install_name)?;
     let prefix = paths.version_dir(&install_name);
 
     let sapis = opts
@@ -187,8 +252,7 @@ pub fn prepare_build_plan(
         let norm = normalize_variant_name(raw);
         if variants::find_variant(&norm).is_none() {
             let hint = ui::suggest_closest(&norm, &valid_names)
-                .map(|s| format!(" Did you mean '{s}'?"))
-                .unwrap_or_default();
+                .map_or_default(|s| format!(" Did you mean '{s}'?"));
             return Err(anyhow!("Unknown variant '{raw}'.{hint}"));
         }
     }
@@ -218,11 +282,18 @@ pub fn prepare_build_plan(
         enabled.remove(u);
     }
 
-    let mut extensions = base.extensions.clone();
     for ext in &opts.exts {
-        if !extensions.contains(ext) {
-            extensions.push(ext.clone());
+        if !extensions.iter().any(|e| &e.spec == ext) {
+            extensions.push(PlannedExtension {
+                spec: ext.clone(),
+                configure_args: Vec::new(),
+                enabled: true,
+            });
         }
+    }
+
+    for (k, v) in &opts.extra_ini {
+        base.ini.insert(k.clone(), v.clone());
     }
 
     let mut extra_user_args = base.configure_args.clone();
@@ -238,7 +309,8 @@ pub fn prepare_build_plan(
         warnings.push(format!("Unknown variant '{u}' ignored."));
     }
 
-    let env = probe.build_env_for_php(&resolved.version, &enabled, &base.env);
+    let user_env = base.env;
+    let build_env = probe.build_env_for_php(&resolved.version, &enabled, &user_env);
     let configure_args = variants::build_configure_args(
         &resolved.version,
         &prefix,
@@ -259,13 +331,103 @@ pub fn prepare_build_plan(
         disabled_variants: disabled,
         extensions,
         ini: base.ini,
-        env,
+        user_env,
+        build_env,
         configure_args,
         extra_user_args,
         production_ini: opts.production || base.production_ini,
         jobs: default_jobs(cfg, opts.jobs),
         warnings,
     })
+}
+
+pub fn preflight_check(plan: &BuildPlan, probe: &PlatformProbe) -> PreflightReport {
+    let mut report = PreflightReport::default();
+    let mut pkgs: BTreeSet<String> = BTreeSet::new();
+
+    let need_buildconf = matches!(plan.resolved.source, SourceInfo::Github { .. });
+    let mut tools: Vec<(&str, &str, &str, &str, &str, &str)> = vec![
+        (
+            "cc",
+            "",
+            "build-essential",
+            "gcc",
+            "base-devel",
+            "build-base",
+        ),
+        ("make", "", "make", "make", "make", "make"),
+        (
+            "pkg-config",
+            "pkg-config",
+            "pkg-config",
+            "pkgconf-pkg-config",
+            "pkgconf",
+            "pkgconf",
+        ),
+        ("tar", "", "tar", "tar", "tar", "tar"),
+    ];
+    if plan.enabled_variants.contains("intl") {
+        tools.push((
+            "c++",
+            "",
+            "build-essential",
+            "gcc-c++",
+            "base-devel",
+            "build-base",
+        ));
+    }
+    if need_buildconf {
+        tools.push((
+            "autoconf", "autoconf", "autoconf", "autoconf", "autoconf", "autoconf",
+        ));
+        tools.push(("bison", "bison", "bison", "bison", "bison", "bison"));
+        tools.push(("re2c", "re2c", "re2c", "re2c", "re2c", "re2c"));
+    }
+
+    for (bin, brew, apt, dnf, pacman, apk) in tools {
+        let ok = match bin {
+            "make" => which::which("make").is_ok() || which::which("gmake").is_ok(),
+            "c++" => {
+                which::which("c++").is_ok()
+                    || which::which("g++").is_ok()
+                    || which::which("clang++").is_ok()
+            }
+            "bison" => probe.check_bison_ok(),
+            "re2c" if probe.os == OsKind::MacOs => {
+                which::which("re2c").is_ok() || probe.brew_formula_prefix("re2c").is_some()
+            }
+            other => which::which(other).is_ok(),
+        };
+        if !ok {
+            report.missing_tools.push(bin.to_owned());
+            let pkg = match probe.pkg_manager {
+                PackageManager::Brew => brew,
+                PackageManager::Apt => apt,
+                PackageManager::Dnf => dnf,
+                PackageManager::Pacman => pacman,
+                PackageManager::Apk => apk,
+                PackageManager::Unknown => "",
+            };
+            if !pkg.is_empty() {
+                pkgs.insert(pkg.to_owned());
+            }
+        }
+    }
+
+    let extra_pc_paths: Vec<PathBuf> = plan
+        .build_env
+        .get("PKG_CONFIG_PATH")
+        .map_or_default(|s| std::env::split_paths(s).collect());
+
+    let missing_variants = probe.missing_variant_deps(&plan.enabled_variants, &extra_pc_paths);
+    for (_, vp) in &missing_variants {
+        for p in vp {
+            pkgs.insert(p.clone());
+        }
+    }
+    report.missing_variants = missing_variants;
+    report.install_packages = pkgs.into_iter().collect();
+    report
 }
 
 fn validate_sapis(sapis: &[String]) -> Result<()> {
@@ -314,7 +476,18 @@ pub fn print_build_plan(plan: &BuildPlan) {
         );
     }
     if !plan.extensions.is_empty() {
-        println!("  Extensions: {}", plan.extensions.join(", "));
+        let ext_labels: Vec<String> = plan
+            .extensions
+            .iter()
+            .map(|e| {
+                if e.enabled {
+                    e.spec.clone()
+                } else {
+                    format!("{} [disabled]", e.spec)
+                }
+            })
+            .collect();
+        println!("  Extensions: {}", ext_labels.join(", "));
     }
     match &plan.resolved.source {
         SourceInfo::Release { url, sha256, .. } => {
@@ -327,9 +500,9 @@ pub fn print_build_plan(plan: &BuildPlan) {
             println!("  Source:     {url}");
         }
     }
-    if !plan.env.is_empty() {
+    if !plan.build_env.is_empty() {
         println!("  Env:");
-        for (k, v) in &plan.env {
+        for (k, v) in &plan.build_env {
             println!("    {k}={v}");
         }
     }
@@ -338,6 +511,26 @@ pub fn print_build_plan(plan: &BuildPlan) {
         "    ./configure {}",
         plan.configure_args.join(" \\\n      ")
     );
+    let probe = PlatformProbe::detect();
+    let preflight = preflight_check(plan, &probe);
+    if !preflight.is_ok() {
+        println!(
+            "\n{} Missing dependencies detected:",
+            style("warning:").yellow().bold()
+        );
+        if !preflight.missing_tools.is_empty() {
+            println!("  Tools:    {}", preflight.missing_tools.join(", "));
+        }
+        for (var, pkgs) in &preflight.missing_variants {
+            println!("  Variant:  {var} (missing: {})", pkgs.join(", "));
+        }
+        if !preflight.install_packages.is_empty() {
+            println!(
+                "  Install:  {}",
+                probe.pkg_manager.install_cmd(&preflight.install_packages)
+            );
+        }
+    }
     for w in &plan.warnings {
         eprintln!("{} {w}", style("warning:").yellow().bold());
     }
@@ -363,6 +556,42 @@ pub fn install_php(
         ));
     }
 
+    if !opts.no_preflight {
+        let probe = PlatformProbe::detect();
+        let preflight = preflight_check(&plan, &probe);
+        if !preflight.is_ok() && probe.pkg_manager != PackageManager::Unknown {
+            let mut msg = String::from("Missing build dependencies before download:\n");
+            if !preflight.missing_tools.is_empty() {
+                let _ = writeln!(msg, "  Tools:    {}", preflight.missing_tools.join(", "));
+            }
+            let missing_var_names: Vec<&str> = preflight
+                .missing_variants
+                .iter()
+                .map(|(v, _)| v.as_str())
+                .collect();
+            for (var, pkgs) in &preflight.missing_variants {
+                let _ = writeln!(msg, "  Variant:  {var} (missing: {})", pkgs.join(", "));
+            }
+            if !preflight.install_packages.is_empty() {
+                let _ = writeln!(
+                    msg,
+                    "\nInstall them with:\n  {}",
+                    probe.pkg_manager.install_cmd(&preflight.install_packages)
+                );
+            }
+            if missing_var_names.is_empty() {
+                msg.push_str("\nOr bypass this check with `--no-preflight`.");
+            } else {
+                let _ = writeln!(
+                    msg,
+                    "\nOr skip those variants with `--without {}`, or bypass this check with `--no-preflight`.",
+                    missing_var_names.join(",")
+                );
+            }
+            return Err(anyhow!("{msg}"));
+        }
+    }
+
     paths.ensure_base_dirs()?;
     for w in &plan.warnings {
         eprintln!("{} {w}", style("warning:").yellow().bold());
@@ -384,8 +613,7 @@ pub fn install_php(
 
     let (source_url, expected_sha256) = match &plan.resolved.source {
         SourceInfo::Release { url, sha256, .. } => (url.clone(), sha256.clone()),
-        SourceInfo::Github { url, .. } => (url.clone(), None),
-        SourceInfo::Url { url } => (url.clone(), None),
+        SourceInfo::Github { url, .. } | SourceInfo::Url { url } => (url.clone(), None),
     };
 
     let total_start = Instant::now();
@@ -421,6 +649,7 @@ pub fn install_php(
         std::process::id()
     ));
     let had_backup = match run_compile_and_install(
+        paths,
         &plan,
         &src_dir,
         &log_path,
@@ -480,18 +709,22 @@ pub fn install_php(
     }
 
     // Install requested external extensions against the freshly installed phpize/php-config.
-    for ext_spec in &plan.extensions {
-        ext::install_extension(
+    for ext_plan in &plan.extensions {
+        let installed = ext::install_extension(
             paths,
             cfg,
             &plan.install_name,
-            ext_spec,
+            &ext_plan.spec,
             &ExtInstallOptions {
                 jobs: Some(plan.jobs),
                 verbose: opts.verbose,
-                ..Default::default()
+                configure_args: ext_plan.configure_args.clone(),
+                sapi: None,
             },
         )?;
+        if !ext_plan.enabled {
+            let _ = ext::set_extension_enabled(paths, &plan.install_name, &installed.name, false);
+        }
     }
 
     let final_manifest = InstallManifest::load(&paths.version_manifest(&plan.install_name))?;
@@ -527,7 +760,7 @@ fn manifest_from_plan(
         variants: plan.enabled_variants.iter().cloned().collect(),
         disabled_variants: plan.disabled_variants.iter().cloned().collect(),
         configure_args: plan.extra_user_args.clone(),
-        env: plan.env.clone(),
+        env: plan.user_env.clone(),
         extensions,
         ini: plan.ini.clone(),
         production_ini: plan.production_ini,
@@ -535,6 +768,7 @@ fn manifest_from_plan(
 }
 
 fn run_compile_and_install(
+    paths: &PhpUpPaths,
     plan: &BuildPlan,
     src_dir: &Path,
     log_path: &Path,
@@ -548,7 +782,7 @@ fn run_compile_and_install(
             Command::new("./buildconf")
                 .arg("--force")
                 .current_dir(src_dir),
-            &plan.env,
+            &plan.build_env,
             log_path,
             verbose,
             "Generating configure (buildconf)",
@@ -586,7 +820,7 @@ fn run_compile_and_install(
     configure_cmd.args(&configure_args).current_dir(src_dir);
     ui::run_command_with_progress(
         &mut configure_cmd,
-        &plan.env,
+        &plan.build_env,
         log_path,
         verbose,
         &format!("Configuring PHP {}", plan.resolved.version),
@@ -605,7 +839,7 @@ fn run_compile_and_install(
         .current_dir(src_dir);
     ui::run_command_with_progress(
         &mut make_cmd,
-        &plan.env,
+        &plan.build_env,
         log_path,
         verbose,
         &format!(
@@ -614,6 +848,11 @@ fn run_compile_and_install(
         ),
         ProgressMode::Make { total_targets },
     )?;
+
+    // Stop running FPM gracefully before swapping out an existing installation.
+    if force && plan.prefix.exists() && fpm::is_running(paths, &plan.install_name) {
+        fpm::stop(paths, &plan.install_name, false)?;
+    }
 
     // Atomic swap for `--force` rebuilds: only move the existing install aside AFTER compile succeeds.
     let had_backup = if force && plan.prefix.exists() {
@@ -635,7 +874,7 @@ fn run_compile_and_install(
     install_cmd.arg("install").current_dir(src_dir);
     if let Err(err) = ui::run_command_with_progress(
         &mut install_cmd,
-        &plan.env,
+        &plan.build_env,
         log_path,
         verbose,
         &format!("Installing PHP {}", plan.install_name),
@@ -722,7 +961,7 @@ pub fn patch_fpm_listen(config_text: &str, socket_path: &Path) -> String {
     let mut out = String::with_capacity(config_text.len() + 64);
     for line in config_text.lines() {
         if line.trim_start().starts_with("listen =") {
-            out.push_str(&format!("listen = {}\n", socket_path.display()));
+            let _ = writeln!(out, "listen = {}", socket_path.display());
         } else {
             out.push_str(line);
             out.push('\n');
@@ -760,22 +999,30 @@ fn smoke_test_php(prefix: &Path, sapis: &[String]) -> Result<()> {
 
 pub fn extract_tarball_into(tarball: &Path, dest: &Path) -> Result<PathBuf> {
     fs::create_dir_all(dest)?;
-    let status = Command::new("tar")
+    let out = Command::new("tar")
         .arg("-xf")
         .arg(tarball)
         .arg("-C")
         .arg(dest)
-        .status()
+        .output()
         .context("Failed to execute `tar`")?;
-    if !status.success() {
-        return Err(anyhow!("Failed to extract {}", tarball.display()));
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!(": {}", stderr.trim())
+        };
+        return Err(anyhow!("Failed to extract {}{detail}", tarball.display()));
     }
 
-    // Find the single top-level extracted directory.
+    // Find the single top-level extracted directory (ignoring __MACOSX and hidden metadata dirs).
     let mut dirs = Vec::new();
     for entry in fs::read_dir(dest)? {
         let entry = entry?;
-        if entry.path().is_dir() {
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        if entry.path().is_dir() && name != "__MACOSX" && !name.starts_with('.') {
             dirs.push(entry.path());
         }
     }
@@ -849,7 +1096,9 @@ pub fn upgrade_versions(
         };
 
         if next.version <= current_ver {
-            let minor_hint = if !opts.allow_minor {
+            let minor_hint = if opts.allow_minor {
+                String::new()
+            } else {
                 cache
                     .sorted_releases()
                     .into_iter()
@@ -858,15 +1107,12 @@ pub fn upgrade_versions(
                             && r.version.minor > current_ver.minor
                             && !r.version.is_prerelease()
                     })
-                    .map(|r| {
+                    .map_or_default(|r| {
                         format!(
                             " ({}.{} available with --minor)",
                             r.version.major, r.version.minor
                         )
                     })
-                    .unwrap_or_default()
-            } else {
-                String::new()
             };
             println!("{name}: already up to date ({current_ver}){minor_hint}.");
             continue;
@@ -906,6 +1152,8 @@ pub fn upgrade_versions(
             force: is_custom_name,
             verbose: opts.verbose,
             refresh: false,
+            no_preflight: false,
+            extra_ini: BTreeMap::new(),
             extra_configure_args: Vec::new(),
         };
 
@@ -914,9 +1162,16 @@ pub fn upgrade_versions(
         if !opts.dry_run && new_name != name {
             // Update default pointer if upgrading the global default version.
             if paths.default_version()?.as_deref() == Some(name.as_str()) {
-                crate::shell::set_default_version(paths, &new_name)?;
+                shell::set_default_version(paths, &new_name)?;
+            }
+            // Update the live shell if upgrading the currently active version.
+            if std::env::var("PHPUP_ACTIVE").ok().as_deref() == Some(name.as_str()) {
+                let _ = shell::write_env_file_if_requested(paths, Some(&new_name));
             }
             if !opts.keep_old {
+                if fpm::is_running(paths, &name) {
+                    fpm::stop(paths, &name, false)?;
+                }
                 let old_dir = paths.version_dir(&name);
                 if old_dir.is_dir() {
                     fs::remove_dir_all(&old_dir)?;
@@ -943,5 +1198,63 @@ mod tests {
         assert!(out.contains("listen = /home/u/.phpup/versions/8.4.5/var/run/php-fpm.sock"));
         assert!(!out.contains("127.0.0.1:9000"));
         assert!(out.contains("listen.mode = 0660"));
+    }
+
+    #[test]
+    fn manifest_only_persists_user_env_and_preserves_ext_plan() {
+        let mut user_env = BTreeMap::new();
+        user_env.insert("CUSTOM_FLAG".to_owned(), "1".to_owned());
+        let mut build_env = user_env.clone();
+        build_env.insert("LDFLAGS".to_owned(), "-L/opt/homebrew/lib".to_owned());
+
+        let plan = BuildPlan {
+            resolved: ResolvedSpec {
+                version: crate::semver::PhpVersion::new(8, 4, 5),
+                default_name: "8.4.5".to_owned(),
+                source: SourceInfo::Url {
+                    url: "https://example.invalid/php-8.4.5.tar.xz".to_owned(),
+                },
+                filename: "php-8.4.5.tar.xz".to_owned(),
+            },
+            install_name: "8.4.5".to_owned(),
+            prefix: PathBuf::from("/tmp/php/8.4.5"),
+            profile_name: Some("default".to_owned()),
+            sapis: vec!["cli".to_owned()],
+            enabled_variants: BTreeSet::new(),
+            disabled_variants: BTreeSet::new(),
+            extensions: Vec::new(),
+            ini: BTreeMap::new(),
+            user_env,
+            build_env,
+            configure_args: Vec::new(),
+            extra_user_args: Vec::new(),
+            production_ini: false,
+            jobs: 4,
+            warnings: Vec::new(),
+        };
+
+        let manifest = manifest_from_plan(&plan, Vec::new());
+        assert_eq!(
+            manifest.env.get("CUSTOM_FLAG").map(String::as_str),
+            Some("1")
+        );
+        assert!(!manifest.env.contains_key("LDFLAGS"));
+
+        let mut with_ext = manifest;
+        with_ext.upsert_extension(crate::config::InstalledExtension {
+            name: "xdebug".to_owned(),
+            spec: "xdebug@3.4.0".to_owned(),
+            version: Some("3.4.0".to_owned()),
+            source: "pecl".to_owned(),
+            zend: true,
+            enabled: false,
+            ini_file: Some("90-xdebug.ini".to_owned()),
+            configure_args: vec!["--enable-xdebug-dev".to_owned()],
+        });
+        let planned = planned_exts_from_manifest(&with_ext);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].spec, "xdebug@3.4.0");
+        assert!(!planned[0].enabled);
+        assert_eq!(planned[0].configure_args, vec!["--enable-xdebug-dev"]);
     }
 }

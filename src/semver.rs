@@ -109,6 +109,9 @@ impl PhpVersion {
         } else {
             None
         };
+        if parts.len() == 4 && !is_wildcard(parts[3]) {
+            let _ = parse_u32_part(parts[3], input)?;
+        }
 
         Ok((major, minor, patch, pre))
     }
@@ -291,7 +294,11 @@ impl Constraint {
         let mut or_groups = Vec::new();
 
         for part in normalized.split('|') {
-            let group = parse_and_group(part.trim())?;
+            let branch = part.trim();
+            if branch.is_empty() {
+                return Err(VersionError::InvalidConstraint(input.to_owned()));
+            }
+            let group = parse_and_group(branch)?;
             or_groups.push(group);
         }
 
@@ -360,11 +367,20 @@ fn strip_alias(clause: &str) -> &str {
     }
 }
 
-fn strip_stability(token: &str) -> &str {
+fn strip_stability(token: &str) -> (&str, Option<PreReleaseKind>) {
     if let Some(pos) = token.find('@') {
-        token[..pos].trim()
+        let base = token[..pos].trim();
+        let stab = token[pos + 1..].trim().to_ascii_lowercase();
+        let pre_kind = match stab.as_str() {
+            "dev" => Some(PreReleaseKind::Dev),
+            "alpha" => Some(PreReleaseKind::Alpha),
+            "beta" => Some(PreReleaseKind::Beta),
+            "rc" => Some(PreReleaseKind::Rc),
+            _ => None,
+        };
+        (base, pre_kind)
     } else {
-        token.trim()
+        (token.trim(), None)
     }
 }
 
@@ -380,15 +396,18 @@ fn parse_and_group(raw: &str) -> Result<AndGroup, VersionError> {
     // Handle hyphen range: `8.1 - 8.3` or `8.1.2 - 8.3.4`
     if let Some((left, right)) = split_hyphen_range(without_alias) {
         let mut comps = Vec::new();
-        let (lmaj, lmin, lpat, lpre) = PhpVersion::parse_partial(strip_stability(left))?;
-        let (rmaj, rmin, rpat, rpre) = PhpVersion::parse_partial(strip_stability(right))?;
-        let allows_pre = lpre.is_some() || rpre.is_some();
+        let (left_clean, left_stab_pre) = strip_stability(left);
+        let (right_clean, right_stab_pre) = strip_stability(right);
+        let (lmaj, lmin, lpat, lpre) = PhpVersion::parse_partial(left_clean)?;
+        let (rmaj, rmin, rpat, rpre) = PhpVersion::parse_partial(right_clean)?;
+        let allows_pre =
+            lpre.is_some() || rpre.is_some() || left_stab_pre.is_some() || right_stab_pre.is_some();
 
         let low = PhpVersion {
             major: lmaj,
             minor: lmin.unwrap_or(0),
             patch: lpat.unwrap_or(0),
-            pre: lpre,
+            pre: lpre.or_else(|| left_stab_pre.map(|kind| PreRelease { kind, num: 0 })),
         };
         comps.push(Comparator {
             op: Op::Ge,
@@ -434,11 +453,19 @@ fn parse_and_group(raw: &str) -> Result<AndGroup, VersionError> {
     let mut allows_prerelease = false;
 
     for token in tokens {
-        let tok = strip_stability(&token);
+        let (tok, stab_pre) = strip_stability(&token);
+        allows_prerelease |= stab_pre.is_some();
         if tok.is_empty() || matches!(tok, "*" | "x" | "X") {
             continue;
         }
-        let (token_comps, token_pre) = parse_single_constraint(tok)?;
+        let (mut token_comps, token_pre) = parse_single_constraint(tok)?;
+        if let Some(kind) = stab_pre {
+            for comp in &mut token_comps {
+                if comp.op == Op::Ge && comp.version.pre.is_none() {
+                    comp.version.pre = Some(PreRelease { kind, num: 0 });
+                }
+            }
+        }
         allows_prerelease |= token_pre;
         comparators.extend(token_comps);
     }
@@ -805,5 +832,30 @@ mod tests {
         let gt = c(">8.2");
         assert!(!gt.matches(&v("8.2.99")));
         assert!(gt.matches(&v("8.3.0")));
+    }
+
+    #[test]
+    fn rejects_empty_or_branches_and_validates_fourth_segment() {
+        assert!(Constraint::parse("^8.3 || ").is_err());
+        assert!(Constraint::parse("|| ^8.3").is_err());
+        assert!(Constraint::parse("^8.1 || || ^8.3").is_err());
+
+        assert!(PhpVersion::from_str("8.1.0.0").is_ok());
+        assert!(PhpVersion::from_str("8.1.0.abc").is_err());
+    }
+
+    #[test]
+    fn stability_flags_allow_prereleases_when_requested() {
+        let dev = c(">=8.4@dev");
+        assert!(dev.matches(&v("8.4.0RC1")));
+        assert!(dev.matches(&v("8.4.5")));
+
+        let rc = c("^8.4@RC");
+        assert!(rc.matches(&v("8.4.0RC2")));
+        assert!(!rc.matches(&v("8.3.9")));
+
+        let stable = c(">=8.4@stable");
+        assert!(!stable.matches(&v("8.4.0RC1")));
+        assert!(stable.matches(&v("8.4.0")));
     }
 }
