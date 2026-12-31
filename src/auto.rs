@@ -72,7 +72,6 @@ pub fn detect_project(start_dir: &Path, include_dev: bool) -> Result<Option<Proj
 fn inspect_directory(dir: &Path, include_dev: bool) -> Result<Option<ProjectDetection>> {
     let phpup_toml = dir.join(".phpup.toml");
     let php_version = dir.join(".php-version");
-    let phpbrewrc = dir.join(".phpbrewrc");
     let tool_versions = dir.join(".tool-versions");
     let composer_lock = dir.join("composer.lock");
     let composer_json = dir.join("composer.json");
@@ -99,7 +98,7 @@ fn inspect_directory(dir: &Path, include_dev: bool) -> Result<Option<ProjectDete
         project_config = Some(cfg);
     }
 
-    // 2. `.php-version` / `.phpbrewrc` / `.tool-versions`
+    // 2. `.php-version` / `.tool-versions`
     if constraints.is_empty() && php_version.is_file() {
         if let Ok(raw) = fs::read_to_string(&php_version) {
             let line = raw
@@ -111,15 +110,6 @@ fn inspect_directory(dir: &Path, include_dev: bool) -> Result<Option<ProjectDete
                     detected_files.push(".php-version".to_owned());
                     constraints.push(".php-version", c);
                 }
-            }
-        }
-    }
-
-    if constraints.is_empty() && phpbrewrc.is_file() {
-        if let Some(ver) = parse_phpbrewrc(&phpbrewrc) {
-            if let Ok(c) = Constraint::parse(&ver) {
-                detected_files.push(".phpbrewrc".to_owned());
-                constraints.push(".phpbrewrc", c);
             }
         }
     }
@@ -205,23 +195,6 @@ fn inspect_directory(dir: &Path, include_dev: bool) -> Result<Option<ProjectDete
         profile_hint,
         project_config,
     }))
-}
-
-fn parse_phpbrewrc(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("phpbrew use ")
-            .or_else(|| trimmed.strip_prefix("phpbrew switch "))
-        {
-            let ver = rest.trim().trim_start_matches("php-");
-            if !ver.is_empty() {
-                return Some(ver.to_owned());
-            }
-        }
-    }
-    None
 }
 
 fn parse_tool_versions_php(path: &Path) -> Option<String> {
@@ -407,6 +380,7 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
                 exts: det.required_external_exts.iter().cloned().collect(),
                 sapis: det.project_config.as_ref().and_then(|c| c.sapis.clone()),
                 production: false,
+                static_build: false,
                 jobs: None,
                 keep_source: false,
                 dry_run: false,
@@ -639,12 +613,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_phpbrewrc_and_tool_versions() {
+    fn parses_tool_versions() {
         let tmp = TempDir::new().unwrap();
-        let rc = tmp.path().join(".phpbrewrc");
-        fs::write(&rc, "phpbrew use php-8.2.15\n").unwrap();
-        assert_eq!(parse_phpbrewrc(&rc).as_deref(), Some("8.2.15"));
-
         let tv = tmp.path().join(".tool-versions");
         fs::write(&tv, "nodejs 22.0.0\nphp 8.3.12\n").unwrap();
         assert_eq!(parse_tool_versions_php(&tv).as_deref(), Some("8.3.12"));

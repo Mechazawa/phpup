@@ -107,6 +107,7 @@ impl Default for GlobalConfig {
                 env: BTreeMap::new(),
                 ini: BTreeMap::new(),
                 production_ini: false,
+                static_build: false,
             },
         );
         profiles.insert(
@@ -120,6 +121,7 @@ impl Default for GlobalConfig {
                 env: BTreeMap::new(),
                 ini: BTreeMap::new(),
                 production_ini: false,
+                static_build: false,
             },
         );
         Self {
@@ -201,6 +203,8 @@ pub struct BuildProfile {
     pub ini: BTreeMap<String, String>,
     #[serde(default)]
     pub production_ini: bool,
+    #[serde(default)]
+    pub static_build: bool,
 }
 
 impl Default for BuildProfile {
@@ -214,6 +218,7 @@ impl Default for BuildProfile {
             env: BTreeMap::new(),
             ini: BTreeMap::new(),
             production_ini: false,
+            static_build: false,
         }
     }
 }
@@ -278,6 +283,8 @@ pub struct InstallManifest {
     pub ini: BTreeMap<String, String>,
     #[serde(default)]
     pub production_ini: bool,
+    #[serde(default)]
+    pub static_build: bool,
 }
 
 impl InstallManifest {
@@ -304,6 +311,7 @@ impl InstallManifest {
             env: self.env.clone(),
             ini: self.ini.clone(),
             production_ini: self.production_ini,
+            static_build: self.static_build,
         }
     }
 
@@ -408,6 +416,7 @@ mod tests {
             extensions: Vec::new(),
             ini: BTreeMap::from([("memory_limit".to_owned(), "512M".to_owned())]),
             production_ini: false,
+            static_build: false,
         };
         manifest.upsert_extension(InstalledExtension {
             name: "redis".to_owned(),

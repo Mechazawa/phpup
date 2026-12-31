@@ -33,6 +33,7 @@ pub struct InstallOptions {
     pub exts: Vec<String>,
     pub sapis: Option<Vec<String>>,
     pub production: bool,
+    pub static_build: bool,
     pub jobs: Option<usize>,
     pub keep_source: bool,
     pub dry_run: bool,
@@ -82,6 +83,7 @@ pub struct BuildPlan {
     pub configure_args: Vec<String>,
     pub extra_user_args: Vec<String>,
     pub production_ini: bool,
+    pub static_build: bool,
     pub jobs: usize,
     pub warnings: Vec<String>,
 }
@@ -303,23 +305,49 @@ pub fn prepare_build_plan(
         }
     }
 
+    let static_build = opts.static_build || base.static_build;
     let probe = PlatformProbe::detect();
     let mut warnings = probe.build_warnings(&resolved.version, &enabled);
     for u in unknown {
         warnings.push(format!("Unknown variant '{u}' ignored."));
     }
+    if static_build {
+        if probe.os == OsKind::MacOs {
+            warnings.push(
+                "macOS does not support fully static executables (libSystem remains dynamically linked); --static builds PHP internal libraries and extensions statically."
+                    .to_owned(),
+            );
+        } else if probe.os == OsKind::Linux {
+            if resolved.version < crate::semver::PhpVersion::new(8, 5, 0)
+                && enabled.contains("opcache")
+                && !disabled.contains("opcache")
+            {
+                warnings.push(
+                    "--static disables shared OPcache on PHP < 8.5 (OPcache is statically built into PHP 8.5+)."
+                        .to_owned(),
+                );
+            }
+            if !extensions.is_empty() {
+                warnings.push(
+                    "External .so extensions cannot be loaded by a fully static Linux binary."
+                        .to_owned(),
+                );
+            }
+        }
+    }
 
     let user_env = base.env;
     let build_env = probe.build_env_for_php(&resolved.version, &enabled, &user_env);
-    let configure_args = variants::build_configure_args(
-        &resolved.version,
-        &prefix,
-        &sapis,
-        &enabled,
-        &disabled,
-        &probe,
-        &extra_user_args,
-    );
+    let configure_args = variants::build_configure_args(&variants::ConfigureRequest {
+        version: &resolved.version,
+        prefix: &prefix,
+        sapis: &sapis,
+        enabled: &enabled,
+        disabled: &disabled,
+        probe: &probe,
+        extra_user_args: &extra_user_args,
+        static_build,
+    });
 
     Ok(BuildPlan {
         resolved,
@@ -336,6 +364,7 @@ pub fn prepare_build_plan(
         configure_args,
         extra_user_args,
         production_ini: opts.production || base.production_ini,
+        static_build,
         jobs: default_jobs(cfg, opts.jobs),
         warnings,
     })
@@ -456,6 +485,9 @@ pub fn print_build_plan(plan: &BuildPlan) {
         println!("  Profile:    {p}");
     }
     println!("  SAPIs:      {}", plan.sapis.join(", "));
+    if plan.static_build {
+        println!("  Linking:    static");
+    }
     println!("  Jobs:       {}", plan.jobs);
     println!(
         "  Variants:   {}",
@@ -662,10 +694,7 @@ pub fn install_php(
             if !opts.keep_source {
                 let _ = fs::remove_dir_all(&stage_dir);
             }
-            return Err(err.context(format!(
-                "Build failed; inspect full log at {}",
-                log_path.display()
-            )));
+            return Err(anyhow!("Build failed for PHP {}: {err}", plan.install_name));
         }
     };
 
@@ -764,6 +793,7 @@ fn manifest_from_plan(
         extensions,
         ini: plan.ini.clone(),
         production_ini: plan.production_ini,
+        static_build: plan.static_build,
     }
 }
 
@@ -834,9 +864,11 @@ fn run_compile_and_install(
     };
     let total_targets = ui::estimate_make_targets(src_dir);
     let mut make_cmd = Command::new(make_bin);
-    make_cmd
-        .arg(format!("-j{}", plan.jobs))
-        .current_dir(src_dir);
+    make_cmd.arg(format!("-j{}", plan.jobs));
+    if plan.static_build && cfg!(target_os = "linux") {
+        make_cmd.arg("EXTRA_LDFLAGS_PROGRAM=-all-static");
+    }
+    make_cmd.current_dir(src_dir);
     ui::run_command_with_progress(
         &mut make_cmd,
         &plan.build_env,
@@ -871,7 +903,11 @@ fn run_compile_and_install(
     };
 
     let mut install_cmd = Command::new(make_bin);
-    install_cmd.arg("install").current_dir(src_dir);
+    install_cmd.arg("install");
+    if plan.static_build && cfg!(target_os = "linux") {
+        install_cmd.arg("EXTRA_LDFLAGS_PROGRAM=-all-static");
+    }
+    install_cmd.current_dir(src_dir);
     if let Err(err) = ui::run_command_with_progress(
         &mut install_cmd,
         &plan.build_env,
@@ -928,7 +964,27 @@ fn seed_ini_and_fpm_configs(paths: &PhpUpPaths, plan: &BuildPlan, src_dir: &Path
         }
     }
 
-    // Seed FPM config patched to listen on a per-version Unix socket.
+    // Auto-enable shared OPcache on PHP < 8.5 when built and not in static mode.
+    if plan.enabled_variants.contains("opcache")
+        && !plan.disabled_variants.contains("opcache")
+        && !plan.static_build
+        && plan.resolved.version < crate::semver::PhpVersion::new(8, 5, 0)
+    {
+        let php_config = paths.version_php_config_bin(&plan.install_name);
+        if php_config.is_file() {
+            if let Ok(out) = Command::new(&php_config).arg("--extension-dir").output() {
+                if out.status.success() {
+                    let ext_dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+                    if ext_dir.join("opcache.so").is_file() {
+                        let _ =
+                            ext::write_or_update_ext_ini(&conf_d, "opcache", "zend_extension", 10);
+                    }
+                }
+            }
+        }
+    }
+
+    // Seed FPM config patched to listen on a per-version Unix socket with commented user/group.
     if plan.sapis.iter().any(|s| s == "fpm") {
         let run_dir = paths.version_run_dir(&plan.install_name);
         let log_dir = paths
@@ -949,7 +1005,7 @@ fn seed_ini_and_fpm_configs(paths: &PhpUpPaths, plan: &BuildPlan, src_dir: &Path
         if www_default.is_file() && !www_conf.exists() {
             let content = fs::read_to_string(&www_default)?;
             let sock = paths.version_fpm_sock(&plan.install_name);
-            let patched = patch_fpm_listen(&content, &sock);
+            let patched = patch_fpm_www_conf(&content, &sock);
             fs::write(&www_conf, patched)?;
         }
     }
@@ -957,11 +1013,14 @@ fn seed_ini_and_fpm_configs(paths: &PhpUpPaths, plan: &BuildPlan, src_dir: &Path
     Ok(())
 }
 
-pub fn patch_fpm_listen(config_text: &str, socket_path: &Path) -> String {
+pub fn patch_fpm_www_conf(config_text: &str, socket_path: &Path) -> String {
     let mut out = String::with_capacity(config_text.len() + 64);
     for line in config_text.lines() {
-        if line.trim_start().starts_with("listen =") {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("listen =") {
             let _ = writeln!(out, "listen = {}", socket_path.display());
+        } else if trimmed.starts_with("user =") || trimmed.starts_with("group =") {
+            let _ = writeln!(out, ";{trimmed}");
         } else {
             out.push_str(line);
             out.push('\n');
@@ -1146,6 +1205,7 @@ pub fn upgrade_versions(
             exts: Vec::new(),
             sapis: None,
             production: manifest.production_ini,
+            static_build: manifest.static_build,
             jobs: None,
             keep_source: false,
             dry_run: opts.dry_run,
@@ -1189,14 +1249,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn patches_fpm_listen_directive() {
-        let sample = "[www]\nuser = nobody\nlisten = 127.0.0.1:9000\nlisten.mode = 0660\n";
-        let out = patch_fpm_listen(
+    fn patches_fpm_www_conf_socket_and_user_group() {
+        let sample =
+            "[www]\nuser = nobody\ngroup = nobody\nlisten = 127.0.0.1:9000\nlisten.mode = 0660\n";
+        let out = patch_fpm_www_conf(
             sample,
             Path::new("/home/u/.phpup/versions/8.4.5/var/run/php-fpm.sock"),
         );
         assert!(out.contains("listen = /home/u/.phpup/versions/8.4.5/var/run/php-fpm.sock"));
         assert!(!out.contains("127.0.0.1:9000"));
+        assert!(out.contains(";user = nobody"));
+        assert!(out.contains(";group = nobody"));
         assert!(out.contains("listen.mode = 0660"));
     }
 
@@ -1229,6 +1292,7 @@ mod tests {
             configure_args: Vec::new(),
             extra_user_args: Vec::new(),
             production_ini: false,
+            static_build: false,
             jobs: 4,
             warnings: Vec::new(),
         };

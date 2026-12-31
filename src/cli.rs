@@ -69,6 +69,9 @@ pub enum Commands {
         /// Seed php.ini from php.ini-production instead of php.ini-development
         #[arg(long)]
         production: bool,
+        /// Link PHP statically (--enable-static --disable-shared; -all-static on Linux)
+        #[arg(long = "static")]
+        static_build: bool,
         /// Number of parallel make jobs
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
@@ -499,6 +502,7 @@ pub fn run() -> Result<()> {
             exts,
             sapis,
             production,
+            static_build,
             jobs,
             keep_source,
             dry_run,
@@ -518,6 +522,7 @@ pub fn run() -> Result<()> {
                 exts,
                 sapis,
                 production,
+                static_build,
                 jobs,
                 keep_source,
                 dry_run,
@@ -917,6 +922,9 @@ pub fn run() -> Result<()> {
                     println!("  Profile:  {p}");
                 }
                 println!("  SAPIs:    {}", m.sapis.join(", "));
+                if m.static_build {
+                    println!("  Linking:  static");
+                }
                 println!("  Variants: {}", m.variants.join(", "));
                 if !m.disabled_variants.is_empty() {
                     println!("  Disabled: {}", m.disabled_variants.join(", "));

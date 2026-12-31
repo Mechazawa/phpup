@@ -1,6 +1,6 @@
 [package]
 name = "phpup"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "A fast, declarative PHP version and extension manager for macOS and Linux"
 license = "MIT"

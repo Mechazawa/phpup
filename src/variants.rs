@@ -688,16 +688,30 @@ pub fn classify_composer_ext(raw_name: &str, php_version: Option<&PhpVersion>) -
     }
 }
 
+/// Inputs for generating version-aware `./configure` arguments.
+pub struct ConfigureRequest<'a> {
+    pub version: &'a PhpVersion,
+    pub prefix: &'a Path,
+    pub sapis: &'a [String],
+    pub enabled: &'a BTreeSet<String>,
+    pub disabled: &'a BTreeSet<String>,
+    pub probe: &'a PlatformProbe,
+    pub extra_user_args: &'a [String],
+    pub static_build: bool,
+}
+
 /// Generate version-aware `./configure` arguments for the requested SAPIs and variants.
-pub fn build_configure_args(
-    version: &PhpVersion,
-    prefix: &Path,
-    sapis: &[String],
-    enabled: &BTreeSet<String>,
-    disabled: &BTreeSet<String>,
-    probe: &PlatformProbe,
-    extra_user_args: &[String],
-) -> Vec<String> {
+pub fn build_configure_args(req: &ConfigureRequest<'_>) -> Vec<String> {
+    let ConfigureRequest {
+        version,
+        prefix,
+        sapis,
+        enabled,
+        disabled,
+        probe,
+        extra_user_args,
+        static_build,
+    } = *req;
     let mut args = vec![
         format!("--prefix={}", prefix.display()),
         format!("--with-config-file-path={}/etc", prefix.display()),
@@ -709,6 +723,11 @@ pub fn build_configure_args(
         "--disable-cgi".to_owned(),
         "--enable-short-tags".to_owned(),
     ];
+
+    if static_build {
+        args.push("--enable-static".to_owned());
+        args.push("--disable-shared".to_owned());
+    }
 
     if !enabled.contains("phpdbg") || disabled.contains("phpdbg") {
         args.push("--disable-phpdbg".to_owned());
@@ -876,14 +895,22 @@ pub fn build_configure_args(
                 if has_pdo {
                     args.push("--with-pdo-mysql=mysqlnd".to_owned());
                 }
+                if !enabled.contains("zlib") || disabled.contains("zlib") {
+                    args.push("--disable-mysqlnd-compression-support".to_owned());
+                }
                 if let Some(sock) = probe.detect_mysql_socket() {
                     args.push(format!("--with-mysql-sock={}", sock.display()));
                 }
             }
             "opcache" => {
                 // PHP 8.5+ makes OPcache always-on and removed --enable-opcache.
+                // Shared opcache.so cannot be dlopen'd by an `-all-static` Linux binary.
                 if version < &PhpVersion::new(8, 5, 0) {
-                    args.push("--enable-opcache".to_owned());
+                    if static_build && probe.os == OsKind::Linux {
+                        args.push("--disable-opcache".to_owned());
+                    } else {
+                        args.push("--enable-opcache".to_owned());
+                    }
                 }
             }
             "openssl" => args.push("--with-openssl".to_owned()),
@@ -1119,43 +1146,46 @@ mod tests {
         let disabled = BTreeSet::new();
         let sapis = vec!["cli".to_owned(), "fpm".to_owned()];
 
-        let args74 = build_configure_args(
-            &PhpVersion::new(7, 4, 33),
-            Path::new("/opt/php/7.4.33"),
-            &sapis,
-            &enabled,
-            &disabled,
-            &probe,
-            &[],
-        );
+        let args74 = build_configure_args(&ConfigureRequest {
+            version: &PhpVersion::new(7, 4, 33),
+            prefix: Path::new("/opt/php/7.4.33"),
+            sapis: &sapis,
+            enabled: &enabled,
+            disabled: &disabled,
+            probe: &probe,
+            extra_user_args: &[],
+            static_build: false,
+        });
         assert!(args74.contains(&"--enable-json".to_owned()));
         assert!(args74.contains(&"--enable-opcache".to_owned()));
         assert!(args74.contains(&"--enable-maintainer-zts".to_owned()));
 
-        let args85 = build_configure_args(
-            &PhpVersion::new(8, 5, 1),
-            Path::new("/opt/php/8.5.1"),
-            &sapis,
-            &enabled,
-            &disabled,
-            &probe,
-            &[],
-        );
+        let args85 = build_configure_args(&ConfigureRequest {
+            version: &PhpVersion::new(8, 5, 1),
+            prefix: Path::new("/opt/php/8.5.1"),
+            sapis: &sapis,
+            enabled: &enabled,
+            disabled: &disabled,
+            probe: &probe,
+            extra_user_args: &[],
+            static_build: false,
+        });
         assert!(!args85.contains(&"--enable-json".to_owned()));
         assert!(!args85.contains(&"--enable-opcache".to_owned()));
         assert!(args85.contains(&"--enable-zts".to_owned()));
 
         let mut with_phpdbg = enabled.clone();
         with_phpdbg.insert("phpdbg".to_owned());
-        let args_dbg = build_configure_args(
-            &PhpVersion::new(8, 4, 5),
-            Path::new("/opt/php/8.4.5"),
-            &sapis,
-            &with_phpdbg,
-            &disabled,
-            &probe,
-            &[],
-        );
+        let args_dbg = build_configure_args(&ConfigureRequest {
+            version: &PhpVersion::new(8, 4, 5),
+            prefix: Path::new("/opt/php/8.4.5"),
+            sapis: &sapis,
+            enabled: &with_phpdbg,
+            disabled: &disabled,
+            probe: &probe,
+            extra_user_args: &[],
+            static_build: false,
+        });
         assert!(args_dbg.contains(&"--enable-phpdbg".to_owned()));
         assert!(!args_dbg.contains(&"--disable-phpdbg".to_owned()));
         assert!(DEP_JPEG.brew.contains(&"jpeg-turbo"));
@@ -1202,19 +1232,67 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let args = build_configure_args(
-            &PhpVersion::new(8, 4, 5),
-            Path::new("/opt/php/8.4.5"),
-            &["cli".to_owned()],
-            &enabled,
-            &disabled,
-            &probe,
-            &[],
-        );
+        let args = build_configure_args(&ConfigureRequest {
+            version: &PhpVersion::new(8, 4, 5),
+            prefix: Path::new("/opt/php/8.4.5"),
+            sapis: &["cli".to_owned()],
+            enabled: &enabled,
+            disabled: &disabled,
+            probe: &probe,
+            extra_user_args: &[],
+            static_build: false,
+        });
         assert!(args.contains(&"--with-libxml".to_owned()));
         assert!(args.contains(&"--enable-xml".to_owned()));
         assert!(args.contains(&"--enable-simplexml".to_owned()));
         assert!(!args.contains(&"--enable-dom".to_owned()));
         assert!(!args.contains(&"--enable-xmlwriter".to_owned()));
+    }
+
+    #[test]
+    fn mysql_without_zlib_disables_mysqlnd_compression_and_static_flags_work() {
+        let probe = PlatformProbe {
+            os: OsKind::Linux,
+            arch: "x86_64".to_owned(),
+            brew_prefix: None,
+            brew_opt_entries: std::collections::BTreeMap::new(),
+            pkg_manager: crate::platform::PackageManager::Apt,
+            multiarch_libdir: None,
+        };
+        let enabled: BTreeSet<String> = ["mysql", "opcache"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let disabled = BTreeSet::new();
+
+        let args84_static = build_configure_args(&ConfigureRequest {
+            version: &PhpVersion::new(8, 4, 5),
+            prefix: Path::new("/opt/php/8.4.5"),
+            sapis: &["cli".to_owned()],
+            enabled: &enabled,
+            disabled: &disabled,
+            probe: &probe,
+            extra_user_args: &[],
+            static_build: true,
+        });
+        assert!(args84_static.contains(&"--disable-mysqlnd-compression-support".to_owned()));
+        assert!(args84_static.contains(&"--enable-static".to_owned()));
+        assert!(args84_static.contains(&"--disable-shared".to_owned()));
+        assert!(args84_static.contains(&"--disable-opcache".to_owned()));
+        assert!(!args84_static.contains(&"--enable-opcache".to_owned()));
+
+        let args85_static = build_configure_args(&ConfigureRequest {
+            version: &PhpVersion::new(8, 5, 1),
+            prefix: Path::new("/opt/php/8.5.1"),
+            sapis: &["cli".to_owned()],
+            enabled: &enabled,
+            disabled: &disabled,
+            probe: &probe,
+            extra_user_args: &[],
+            static_build: true,
+        });
+        assert!(args85_static.contains(&"--enable-static".to_owned()));
+        assert!(args85_static.contains(&"--disable-shared".to_owned()));
+        assert!(!args85_static.contains(&"--disable-opcache".to_owned()));
     }
 }

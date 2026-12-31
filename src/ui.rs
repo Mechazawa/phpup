@@ -130,6 +130,10 @@ pub fn run_command_with_progress(
         .with_context(|| format!("Failed to open log {}", log_path.display()))?;
 
     let is_tty = Term::stderr().is_term() && !verbose;
+    let term_cols = usize::from(Term::stderr().size().1);
+    let effective_cols = if term_cols > 0 { term_cols } else { 80 };
+    let spinner_max = effective_cols.saturating_sub(18).clamp(24, 72);
+    let bar_max = effective_cols.saturating_sub(54).clamp(16, 56);
     let start = Instant::now();
 
     let pb = if is_tty {
@@ -205,7 +209,7 @@ pub fn run_command_with_progress(
             match mode {
                 ProgressMode::Configure => {
                     if let Some(status) = extract_configure_status(&line) {
-                        pb.set_message(truncate_msg(&format!("{title}: {status}"), 68));
+                        pb.set_message(truncate_msg(&format!("{title}: {status}"), spinner_max));
                     }
                 }
                 ProgressMode::Make { total_targets } => {
@@ -214,11 +218,11 @@ pub fn run_command_with_progress(
                         let count = guard.compiled_count;
                         if total_targets.is_some() {
                             pb.set_position(count.min(pb.length().unwrap_or(count)));
-                            pb.set_message(truncate_msg(&unit, 56));
+                            pb.set_message(truncate_msg(&unit, bar_max));
                         } else {
                             pb.set_message(truncate_msg(
                                 &format!("{title} [{count} units] {unit}"),
-                                68,
+                                spinner_max,
                             ));
                         }
                     }
@@ -226,13 +230,13 @@ pub fn run_command_with_progress(
                 ProgressMode::MakeInstall => {
                     if let Some(status) = extract_install_status(&line) {
                         guard.install_count += 1;
-                        pb.set_message(truncate_msg(&format!("{title}: {status}"), 68));
+                        pb.set_message(truncate_msg(&format!("{title}: {status}"), spinner_max));
                     }
                 }
                 ProgressMode::Spinner => {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        pb.set_message(truncate_msg(&format!("{title}: {trimmed}"), 68));
+                        pb.set_message(truncate_msg(&format!("{title}: {trimmed}"), spinner_max));
                     }
                 }
             }
@@ -295,7 +299,7 @@ pub fn run_command_with_progress(
     } else {
         pb.finish_and_clear();
         eprintln!(
-            "{} {title} failed with {status} ({})",
+            "{} {title} failed ({status}) ({})",
             style("✗").red().bold(),
             format_duration(elapsed)
         );
@@ -327,7 +331,7 @@ pub fn run_command_with_progress(
             }
         }
         eprintln!("  Full log: {}", log_path.display());
-        Err(anyhow!("{title} exited with status {status}"))
+        Err(anyhow!("{title} failed ({status})"))
     }
 }
 
