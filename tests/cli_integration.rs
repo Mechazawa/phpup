@@ -833,3 +833,133 @@ fn cli_install_dry_run_and_doctor_honor_lib_dirs() {
         "got: {doc_txt}"
     );
 }
+
+#[test]
+fn cli_project_aware_install_and_switch_only_auto() {
+    let root = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core"]);
+
+    // `phpup auto --install` no longer exists.
+    let old_flag = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["auto", "--install"])
+        .output()
+        .unwrap();
+    assert!(!old_flag.status.success());
+
+    // Unmatched project: `auto` errors and suggests `phpup install`.
+    let unmatched = TempDir::new().unwrap();
+    fs::write(
+        unmatched.path().join("composer.json"),
+        r#"{ "require": { "php": "8.2.*" } }"#,
+    )
+    .unwrap();
+    let auto_err = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .current_dir(unmatched.path())
+        .args(["auto"])
+        .output()
+        .unwrap();
+    assert!(!auto_err.status.success());
+    let auto_err_txt = String::from_utf8_lossy(&auto_err.stderr);
+    assert!(
+        auto_err_txt.contains("phpup install"),
+        "got: {auto_err_txt}"
+    );
+
+    let auto_chk = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .current_dir(unmatched.path())
+        .args(["auto", "--check"])
+        .output()
+        .unwrap();
+    assert!(auto_chk.status.success());
+    assert!(
+        String::from_utf8_lossy(&auto_chk.stdout).contains("run `phpup install`"),
+        "got: {}",
+        String::from_utf8_lossy(&auto_chk.stdout)
+    );
+
+    // Matched local PHP with missing extension: bare `install --dry-run` reports missing ext.
+    let matched_missing_ext = TempDir::new().unwrap();
+    fs::write(
+        matched_missing_ext.path().join("composer.json"),
+        r#"{ "require": { "php": "8.4.*", "ext-redis": "*" } }"#,
+    )
+    .unwrap();
+    let ext_dry = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .current_dir(matched_missing_ext.path())
+        .args(["install", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        ext_dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ext_dry.stderr)
+    );
+    let ext_txt = String::from_utf8_lossy(&ext_dry.stdout);
+    assert!(
+        ext_txt.contains("already satisfies project"),
+        "got: {ext_txt}"
+    );
+    assert!(
+        ext_txt.contains("would install missing extensions: redis"),
+        "got: {ext_txt}"
+    );
+
+    // Unmatched local PHP with cached release: bare `install --dry-run -j 4` plans the build.
+    fs::create_dir_all(root.path().join("cache")).unwrap();
+    fs::write(
+        root.path().join("cache/releases.json"),
+        r#"{
+  "fetched_at": "2026-12-31T21:00:00Z",
+  "releases": [
+    {
+      "version": "8.3.28",
+      "filename": "php-8.3.28.tar.xz",
+      "url": "https://www.php.net/distributions/php-8.3.28.tar.xz"
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+    let proj_83 = TempDir::new().unwrap();
+    fs::write(
+        proj_83.path().join("composer.json"),
+        r#"{ "require": { "php": "8.3.*" } }"#,
+    )
+    .unwrap();
+    let plan_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .current_dir(proj_83.path())
+        .args(["install", "--dry-run", "-j", "4"])
+        .output()
+        .unwrap();
+    assert!(
+        plan_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan_txt = String::from_utf8_lossy(&plan_out.stdout);
+    assert!(
+        plan_txt.contains("Build plan: PHP 8.3.28"),
+        "got: {plan_txt}"
+    );
+    assert!(plan_txt.contains("Jobs:       4"), "got: {plan_txt}");
+
+    // Outside any project directory: bare `install` fails clearly.
+    let empty_dir = TempDir::new().unwrap();
+    let none_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .current_dir(empty_dir.path())
+        .args(["install"])
+        .output()
+        .unwrap();
+    assert!(!none_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&none_out.stderr).contains("No project PHP constraint found"),
+        "got: {}",
+        String::from_utf8_lossy(&none_out.stderr)
+    );
+}

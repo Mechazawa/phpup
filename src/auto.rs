@@ -7,12 +7,10 @@ use std::str::FromStr;
 use anyhow::{anyhow, Result};
 use console::style;
 
-use crate::builder::{self, InstallOptions};
 use crate::composer;
-use crate::config::{GlobalConfig, ProjectConfig};
-use crate::ext::{self, ExtInstallOptions};
+use crate::config::ProjectConfig;
+use crate::ext;
 use crate::paths::{InstalledVersion, PhpUpPaths};
-use crate::releases;
 use crate::semver::{Constraint, ConstraintSet, PhpVersion};
 use crate::shell;
 use crate::variants::{self, ComposerExtKind};
@@ -20,14 +18,10 @@ use crate::variants::{self, ComposerExtKind};
 #[derive(Debug, Clone, Default)]
 pub struct AutoOptions {
     pub dir: Option<PathBuf>,
-    pub install: bool,
-    pub latest: bool,
     pub check: bool,
     pub no_dev: bool,
-    pub profile: Option<String>,
     pub print_only: bool,
     pub quiet: bool,
-    pub verbose: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -283,7 +277,7 @@ pub fn find_missing_extensions(
     (missing_bundled, missing_external)
 }
 
-pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> Result<()> {
+pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
     let start = match opts.dir {
         Some(ref d) => d.clone(),
         None => std::env::current_dir()?,
@@ -309,8 +303,8 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
     let installed = paths.list_installed_versions()?;
     let local_match = pick_best_installed(paths, &installed, &det);
 
-    // If `--print` is requested and `--install` is false, stay fast and offline.
-    if opts.print_only && !opts.install {
+    // `--print` stays fast and offline.
+    if opts.print_only {
         if let Some(m) = local_match {
             println!("{}", m.name);
             return Ok(());
@@ -321,7 +315,7 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
     }
 
     // Quiet mode (used by the shell `cd` hook) never makes network calls or installs anything.
-    if opts.quiet && !opts.install {
+    if opts.quiet {
         if let Some(m) = local_match {
             let already_active = std::env::var("PHPUP_ACTIVE").ok().as_deref()
                 == Some(m.name.as_str())
@@ -341,106 +335,15 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
         return Ok(());
     }
 
-    // Option B (signed off):
-    // - Use the newest compatible local version unless `--latest` forces upgrading to newest upstream.
-    // - Only compile a new PHP version when no compatible local version exists (or `--latest` finds a newer one).
-    // - Install missing required extensions onto the chosen local version when `--install` is set.
-    let mut chosen_name = local_match.map(|m| m.name.clone());
-
-    if opts.install && (chosen_name.is_none() || opts.latest) {
-        let cache = releases::load_or_fetch_releases(paths, cfg, false)?;
-        let upstream = cache
-            .sorted_releases()
-            .into_iter()
-            .find(|r| !r.version.is_prerelease() && det.constraints.matches(&r.version));
-
-        let should_install_upstream = match (local_match, upstream) {
-            (None, Some(up)) => Some(up),
-            (Some(local), Some(up)) if opts.latest => local
-                .version
-                .as_ref()
-                .is_none_or(|lv| up.version > *lv)
-                .then_some(up),
-            _ => None,
-        };
-
-        if let Some(target_rel) = should_install_upstream {
-            let profile_name = opts.profile.clone().or_else(|| det.profile_hint.clone());
-            let mut with_variants: Vec<String> = det.required_variants.iter().cloned().collect();
-            let mut without_variants: Vec<String> = Vec::new();
-            if let Some(ref pcfg) = det.project_config {
-                with_variants.extend(pcfg.variants.iter().cloned());
-                without_variants.extend(pcfg.disabled_variants.iter().cloned());
-            }
-
-            let install_opts = InstallOptions {
-                spec: Some(target_rel.version.to_string()),
-                profile: profile_name,
-                from: None,
-                name: None,
-                with: with_variants,
-                without: without_variants,
-                exts: det.required_external_exts.iter().cloned().collect(),
-                sapis: det.project_config.as_ref().and_then(|c| c.sapis.clone()),
-                production: false,
-                static_build: false,
-                jobs: None,
-                keep_source: false,
-                dry_run: false,
-                force: false,
-                verbose: opts.verbose,
-                refresh: false,
-                no_preflight: false,
-                extra_ini: det
-                    .project_config
-                    .as_ref()
-                    .map_or_default(|c| c.ini.clone()),
-                extra_configure_args: Vec::new(),
-                lib_dirs: det
-                    .project_config
-                    .as_ref()
-                    .map_or_default(|c| c.lib_paths.clone()),
-            };
-
-            let manifest = builder::install_php(paths, cfg, &install_opts)?;
-            chosen_name = Some(manifest.name);
-        } else if chosen_name.is_none() {
-            return Err(anyhow!(
-                "No PHP release (>= 7.4) matches project constraints from {}",
-                det.detected_files.join(", ")
-            ));
-        }
-    }
-
-    let Some(name) = chosen_name else {
+    let Some(matched) = local_match else {
         print_detection_report(paths, &installed, &det, None);
         return Err(anyhow!(
-            "No installed PHP version matches project constraints. Run `phpup auto --install` to install one."
+            "No installed PHP version matches project constraints. Run `phpup install` to install one."
         ));
     };
+    let name = matched.name.clone();
 
     let (missing_bundled, missing_external) = find_missing_extensions(paths, &name, &det);
-
-    if opts.install && (!missing_bundled.is_empty() || !missing_external.is_empty()) {
-        for ext_name in missing_bundled.iter().chain(missing_external.iter()) {
-            eprintln!(
-                "{} Installing missing required extension '{}' on PHP {}...",
-                style("==>").cyan().bold(),
-                ext_name,
-                name
-            );
-            ext::install_extension(
-                paths,
-                cfg,
-                &name,
-                ext_name,
-                &ExtInstallOptions {
-                    verbose: opts.verbose,
-                    ..Default::default()
-                },
-            )?;
-        }
-    }
 
     if opts.print_only {
         println!("{name}");
@@ -455,13 +358,14 @@ pub fn run_auto(paths: &PhpUpPaths, cfg: &GlobalConfig, opts: &AutoOptions) -> R
             style(&name).cyan(),
             det.detected_files.join(", ")
         );
-        if !opts.install && (!missing_bundled.is_empty() || !missing_external.is_empty()) {
+        if !missing_bundled.is_empty() || !missing_external.is_empty() {
             let mut all_missing = missing_bundled;
             all_missing.extend(missing_external);
             eprintln!(
-                "{} Missing required extensions on {name}: {} (run `phpup auto --install`)",
+                "{} Missing required extensions on {name}: {} (run `phpup install` or `phpup ext install {} --php {name}`)",
                 style("warning:").yellow().bold(),
-                all_missing.join(", ")
+                all_missing.join(", "),
+                all_missing.join(" ")
             );
         }
         if !env_written {
@@ -558,7 +462,7 @@ fn print_detection_report(
     } else {
         println!(
             "  Selected:   {}",
-            style("none installed (run `phpup auto --install`)").yellow()
+            style("none installed (run `phpup install`)").yellow()
         );
         if !installed.is_empty() {
             let names: Vec<&str> = installed.iter().map(|v| v.name.as_str()).collect();

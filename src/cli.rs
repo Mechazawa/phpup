@@ -29,7 +29,7 @@ use crate::variants;
     name = "phpup",
     version,
     about = "A fast, declarative PHP version and extension manager for macOS and Linux",
-    after_help = "Examples:\n  phpup doctor\n  phpup install 8.4 --with intl,gd --ext redis\n  phpup auto --install\n  phpup upgrade 8.4\n  eval \"$(phpup init zsh --auto --prompt)\""
+    after_help = "Examples:\n  phpup doctor\n  phpup install\n  phpup install 8.4 --with intl,gd --ext redis\n  phpup auto\n  phpup upgrade 8.4\n  eval \"$(phpup init zsh --auto --prompt)\""
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -41,7 +41,7 @@ pub enum Commands {
     /// Install a PHP version
     #[command(
         alias = "i",
-        after_help = "Examples:\n  phpup install 8.4\n  phpup install 8.4 --with intl,gd --without pear --ext redis,xdebug/xdebug\n  phpup install 8.4 --from 8.3 --dry-run\n  phpup install 8.4.5 -- --enable-dtrace"
+        after_help = "Examples:\n  phpup install\n  phpup install --dry-run\n  phpup install 8.4\n  phpup install 8.4 --with intl,gd --without pear --ext redis,xdebug/xdebug\n  phpup install 8.4 --from 8.3 --dry-run\n  phpup install 8.4.5 -- --enable-dtrace"
     )]
     Install {
         /// Version spec (e.g. 8.4, 8.4.5, latest, 8.4.0RC1, github:php/php-src@master)
@@ -97,6 +97,12 @@ pub enum Commands {
         /// Custom library prefix(es) to wire into `PKG_CONFIG_PATH`, `PATH`, `LDFLAGS`, and `CPPFLAGS`
         #[arg(long = "lib-dir", value_delimiter = ',')]
         lib_dirs: Vec<String>,
+        /// When installing from project files (no version arg), install the newest compatible upstream release even if a local match exists
+        #[arg(long)]
+        latest: bool,
+        /// When installing from project files, ignore Composer require-dev constraints
+        #[arg(long)]
+        no_dev: bool,
         /// Raw arguments passed verbatim to ./configure after `--`
         #[arg(last = true)]
         configure_args: Vec<String>,
@@ -183,37 +189,23 @@ pub enum Commands {
     Off,
 
     /// Detect and activate a compatible PHP version from the current directory upward
-    #[command(
-        after_help = "Examples:\n  phpup auto --check\n  phpup auto --install\n  phpup auto --install --latest"
-    )]
+    #[command(after_help = "Examples:\n  phpup auto\n  phpup auto --check\n  phpup auto --print")]
     Auto {
         /// Starting directory (defaults to current working directory)
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Install a compatible PHP version (only if none exists locally) and missing extensions
-        #[arg(short = 'i', long)]
-        install: bool,
-        /// With --install, install the newest upstream compatible release even if an older local match exists
-        #[arg(long)]
-        latest: bool,
-        /// Print detected constraints and resolution without switching or installing
+        /// Print detected constraints and resolution without switching
         #[arg(long, alias = "dry-run")]
         check: bool,
         /// Ignore require-dev / platform-dev constraints
         #[arg(long)]
         no_dev: bool,
-        /// Base profile to use when --install compiles a new PHP version
-        #[arg(long)]
-        profile: Option<String>,
         /// Print only the resolved version name
         #[arg(long)]
         print: bool,
         /// Quiet mode for shell cd hooks (never makes network calls)
         #[arg(long)]
         quiet: bool,
-        /// Stream compiler output when installing
-        #[arg(short = 'v', long)]
-        verbose: bool,
     },
 
     /// Run a command under a specific PHP version (or `auto`, or `--all`)
@@ -566,6 +558,8 @@ pub fn run() -> Result<()> {
             refresh,
             no_preflight,
             lib_dirs,
+            latest,
+            no_dev,
             configure_args,
         } => {
             let opts = InstallOptions {
@@ -589,8 +583,14 @@ pub fn run() -> Result<()> {
                 extra_ini: BTreeMap::new(),
                 extra_configure_args: configure_args,
                 lib_dirs,
+                latest,
+                no_dev,
             };
-            builder::install_php(&paths, &cfg, &opts)?;
+            if opts.spec.is_none() && opts.from.is_none() {
+                builder::install_for_project(&paths, &cfg, &opts)?;
+            } else {
+                builder::install_php(&paths, &cfg, &opts)?;
+            }
         }
 
         Commands::Upgrade {
@@ -732,28 +732,19 @@ pub fn run() -> Result<()> {
 
         Commands::Auto {
             dir,
-            install,
-            latest,
             check,
             no_dev,
-            profile,
             print,
             quiet,
-            verbose,
         } => {
             auto::run_auto(
                 &paths,
-                &cfg,
                 &AutoOptions {
                     dir,
-                    install,
-                    latest,
                     check,
                     no_dev,
-                    profile,
                     print_only: print,
                     quiet,
-                    verbose,
                 },
             )?;
         }

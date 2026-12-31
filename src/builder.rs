@@ -44,6 +44,8 @@ pub struct InstallOptions {
     pub extra_ini: BTreeMap<String, String>,
     pub extra_configure_args: Vec<String>,
     pub lib_dirs: Vec<String>,
+    pub latest: bool,
+    pub no_dev: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -606,6 +608,168 @@ pub fn print_build_plan(plan: &BuildPlan) {
     for w in &plan.warnings {
         eprintln!("{} {w}", style("warning:").yellow().bold());
     }
+}
+
+pub fn install_for_project(
+    paths: &PhpUpPaths,
+    cfg: &GlobalConfig,
+    opts: &InstallOptions,
+) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let Some(det) = crate::auto::detect_project(&cwd, !opts.no_dev)? else {
+        return Err(anyhow!(
+            "No project PHP constraint found walking up from {}. Specify a PHP version to install (e.g. `phpup install 8.4`).",
+            cwd.display()
+        ));
+    };
+
+    let installed = paths.list_installed_versions()?;
+    let local_match = crate::auto::pick_best_installed(paths, &installed, &det);
+    let detected_label = det.detected_files.join(", ");
+
+    let install_missing_exts = |name: &str| -> Result<()> {
+        let (mut missing, missing_ext) = crate::auto::find_missing_extensions(paths, name, &det);
+        missing.extend(missing_ext);
+        if missing.is_empty() {
+            println!(
+                "{} PHP {} already satisfies project ({detected_label}).",
+                style("✓").green().bold(),
+                style(name).cyan()
+            );
+            return Ok(());
+        }
+        if opts.dry_run {
+            println!(
+                "PHP {name} already satisfies project ({detected_label}); would install missing extensions: {}",
+                missing.join(", ")
+            );
+            return Ok(());
+        }
+        for ext_name in &missing {
+            eprintln!(
+                "{} Installing missing required extension '{ext_name}' on PHP {name}...",
+                style("==>").cyan().bold(),
+            );
+            ext::install_extension(
+                paths,
+                cfg,
+                name,
+                ext_name,
+                &ExtInstallOptions {
+                    jobs: opts.jobs,
+                    verbose: opts.verbose,
+                    configure_args: Vec::new(),
+                    sapi: None,
+                    lib_paths: opts.lib_dirs.clone(),
+                },
+            )?;
+        }
+        println!(
+            "{} PHP {} is ready for project ({detected_label}).",
+            style("✓").green().bold(),
+            style(name).cyan()
+        );
+        Ok(())
+    };
+
+    if let Some(local) = local_match {
+        if !opts.force && !opts.latest {
+            return install_missing_exts(&local.name);
+        }
+    }
+
+    let cache = releases::load_or_fetch_releases(paths, cfg, opts.refresh)?;
+    let sorted = cache.sorted_releases();
+    let upstream = sorted
+        .iter()
+        .copied()
+        .find(|r| !r.version.is_prerelease() && det.constraints.matches(&r.version))
+        .or_else(|| {
+            sorted
+                .iter()
+                .copied()
+                .find(|r| det.constraints.matches(&r.version))
+        });
+
+    let Some(target_rel) = upstream else {
+        return Err(anyhow!(
+            "No PHP release (>= 7.4) matches project constraints from {detected_label}"
+        ));
+    };
+
+    if let Some(local) = local_match {
+        if !opts.force
+            && local
+                .version
+                .as_ref()
+                .is_some_and(|lv| target_rel.version <= *lv)
+        {
+            return install_missing_exts(&local.name);
+        }
+    }
+
+    let mut with_variants: Vec<String> = det.required_variants.iter().cloned().collect();
+    let mut without_variants: Vec<String> = Vec::new();
+    let mut extra_ini = BTreeMap::new();
+    let mut project_lib_paths: Vec<String> = Vec::new();
+    if let Some(ref pcfg) = det.project_config {
+        with_variants.extend(pcfg.variants.iter().cloned());
+        without_variants.extend(pcfg.disabled_variants.iter().cloned());
+        extra_ini.clone_from(&pcfg.ini);
+        project_lib_paths.clone_from(&pcfg.lib_paths);
+    }
+    for v in &opts.with {
+        if !with_variants.contains(v) {
+            with_variants.push(v.clone());
+        }
+    }
+    for v in &opts.without {
+        if !without_variants.contains(v) {
+            without_variants.push(v.clone());
+        }
+    }
+    let mut exts: Vec<String> = det.required_external_exts.iter().cloned().collect();
+    for e in &opts.exts {
+        if !exts.contains(e) {
+            exts.push(e.clone());
+        }
+    }
+    for (k, v) in &opts.extra_ini {
+        extra_ini.insert(k.clone(), v.clone());
+    }
+    let lib_dirs =
+        crate::platform::merge_lib_paths([project_lib_paths.as_slice(), opts.lib_dirs.as_slice()]);
+
+    let merged = InstallOptions {
+        spec: Some(target_rel.version.to_string()),
+        profile: opts.profile.clone().or_else(|| det.profile_hint.clone()),
+        from: None,
+        name: opts.name.clone(),
+        with: with_variants,
+        without: without_variants,
+        exts,
+        sapis: opts
+            .sapis
+            .clone()
+            .or_else(|| det.project_config.as_ref().and_then(|c| c.sapis.clone())),
+        production: opts.production,
+        static_build: opts.static_build,
+        jobs: opts.jobs,
+        keep_source: opts.keep_source,
+        dry_run: opts.dry_run,
+        force: opts.force,
+        verbose: opts.verbose,
+        refresh: opts.refresh,
+        no_preflight: opts.no_preflight,
+        extra_ini,
+        extra_configure_args: opts.extra_configure_args.clone(),
+        lib_dirs,
+        latest: opts.latest,
+        no_dev: opts.no_dev,
+    };
+
+    install_php(paths, cfg, &merged)?;
+    Ok(())
 }
 
 pub fn install_php(
@@ -1339,6 +1503,8 @@ pub fn rebuild_versions(
             extra_ini: BTreeMap::new(),
             extra_configure_args: Vec::new(),
             lib_dirs: Vec::new(),
+            latest: false,
+            no_dev: false,
         };
 
         match install_php(paths, cfg, &install_opts) {
@@ -1497,6 +1663,8 @@ pub fn upgrade_versions(
             extra_ini: BTreeMap::new(),
             extra_configure_args: Vec::new(),
             lib_dirs: Vec::new(),
+            latest: false,
+            no_dev: false,
         };
 
         install_php(paths, cfg, &install_opts)?;
