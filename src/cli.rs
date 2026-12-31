@@ -125,6 +125,9 @@ pub enum Commands {
         /// Keep the previous patch installation after upgrading
         #[arg(long)]
         keep_old: bool,
+        /// Number of parallel make jobs
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
         /// Show upgrade plan without building
         #[arg(long)]
         dry_run: bool,
@@ -393,7 +396,11 @@ pub enum ExtCommands {
     #[command(alias = "ls")]
     List {
         /// Version name (defaults to active version)
+        #[arg(conflicts_with = "php")]
         version: Option<String>,
+        /// Target PHP version (defaults to active version)
+        #[arg(long, conflicts_with = "version")]
+        php: Option<String>,
     },
     /// Install one or more extensions (PECL, PIE vendor/pkg, github:owner/repo, or bundled)
     #[command(alias = "i")]
@@ -598,6 +605,7 @@ pub fn run() -> Result<()> {
             all,
             minor,
             keep_old,
+            jobs,
             dry_run,
             verbose,
         } => {
@@ -609,6 +617,7 @@ pub fn run() -> Result<()> {
                     all,
                     allow_minor: minor,
                     keep_old,
+                    jobs,
                     dry_run,
                     verbose,
                 },
@@ -1132,8 +1141,9 @@ pub fn run() -> Result<()> {
         }
 
         Commands::Ext { command } => match command {
-            ExtCommands::List { version } => {
-                let name = paths.require_active_or_selected(version.as_deref())?;
+            ExtCommands::List { version, php } => {
+                let target = version.or(php);
+                let name = paths.require_active_or_selected(target.as_deref())?;
                 ext::list_extensions(&paths, &name)?;
             }
             ExtCommands::Install {

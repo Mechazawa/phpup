@@ -963,3 +963,31 @@ fn cli_project_aware_install_and_switch_only_auto() {
         String::from_utf8_lossy(&none_out.stderr)
     );
 }
+
+#[test]
+fn cli_upgrade_jobs_and_ext_list_php_flag() {
+    let up_help = Command::new(phpup_bin())
+        .args(["upgrade", "--help"])
+        .output()
+        .unwrap();
+    assert!(up_help.status.success());
+    let up_txt = String::from_utf8_lossy(&up_help.stdout);
+    assert!(
+        up_txt.contains("-j") && up_txt.contains("--jobs"),
+        "got: {up_txt}"
+    );
+
+    let root = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core", "intl"]);
+    let list_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["ext", "list", "--php", "8.4.5"])
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&list_out.stdout).contains("intl"));
+}

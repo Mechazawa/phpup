@@ -1548,6 +1548,7 @@ pub struct UpgradeOptions {
     pub all: bool,
     pub allow_minor: bool,
     pub keep_old: bool,
+    pub jobs: Option<usize>,
     pub dry_run: bool,
     pub verbose: bool,
 }
@@ -1653,7 +1654,7 @@ pub fn upgrade_versions(
             sapis: None,
             production: manifest.production_ini,
             static_build: manifest.static_build,
-            jobs: None,
+            jobs: opts.jobs,
             keep_source: false,
             dry_run: opts.dry_run,
             force: is_custom_name,
