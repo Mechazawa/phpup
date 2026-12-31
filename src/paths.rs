@@ -205,6 +205,10 @@ impl PhpUpPaths {
             .with_context(|| format!("Failed to read {}", versions_dir.display()))?
         {
             let entry = entry?;
+            // Skip minor-series symlinks (e.g. `versions/8.4 -> 8.4.29`) so they are not double-counted.
+            if entry.file_type()?.is_symlink() {
+                continue;
+            }
             let path = entry.path();
             if !path.is_dir() {
                 continue;
@@ -242,6 +246,73 @@ impl PhpUpPaths {
         });
 
         Ok(installed)
+    }
+
+    /// Maintain stable relative minor-series symlinks (`versions/8.4 -> 8.4.29`) pointing to the
+    /// newest installed patch of each minor series, without ever overwriting a real directory.
+    pub fn sync_minor_symlinks(&self) -> Result<()> {
+        let versions_dir = self.versions_dir();
+        if !versions_dir.is_dir() {
+            return Ok(());
+        }
+
+        let installed = self.list_installed_versions()?;
+        let mut desired: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for entry in &installed {
+            if let Some(ref v) = entry.version {
+                let minor = v.minor_series();
+                desired.entry(minor).or_insert_with(|| entry.name.clone());
+            }
+        }
+
+        for (minor, target_name) in &desired {
+            let link_path = versions_dir.join(minor);
+            if let Ok(meta) = fs::symlink_metadata(&link_path) {
+                if !meta.file_type().is_symlink() {
+                    // Never clobber a real directory (e.g. a custom `--name 8.4` install).
+                    continue;
+                }
+                if fs::read_link(&link_path)
+                    .ok()
+                    .and_then(|p| p.to_str().map(str::to_owned))
+                    .as_deref()
+                    == Some(target_name.as_str())
+                {
+                    continue;
+                }
+            }
+            let tmp_link = versions_dir.join(format!(".{minor}.tmp.{}", std::process::id()));
+            let _ = fs::remove_file(&tmp_link);
+            std::os::unix::fs::symlink(target_name, &tmp_link).with_context(|| {
+                format!(
+                    "Failed to create symlink {} -> {target_name}",
+                    tmp_link.display()
+                )
+            })?;
+            fs::rename(&tmp_link, &link_path).with_context(|| {
+                let _ = fs::remove_file(&tmp_link);
+                format!(
+                    "Failed to replace symlink {} -> {target_name}",
+                    link_path.display()
+                )
+            })?;
+        }
+
+        for entry in fs::read_dir(&versions_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if is_minor_series_name(&name) && !desired.contains_key(&name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+
+        Ok(())
     }
 
     /// Resolve a user-supplied spec (`8.4.5`, `8.4`, `8`, `8.4-zts`, `php-8.4.5`, `system`)
@@ -386,6 +457,19 @@ fn parse_version_from_name(name: &str) -> Option<PhpVersion> {
     PhpVersion::from_str(prefix).ok()
 }
 
+fn is_minor_series_name(name: &str) -> bool {
+    let mut parts = name.split('.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(maj), Some(min), None) => {
+            !maj.is_empty()
+                && !min.is_empty()
+                && maj.chars().all(|c| c.is_ascii_digit())
+                && min.chars().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +561,50 @@ mod tests {
                 "expected '{bad}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn syncs_minor_symlinks_without_double_counting_or_clobbering_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let paths = PhpUpPaths::from_root(tmp.path());
+        let make_ver = |name: &str| {
+            let bin = paths.version_bin_dir(name);
+            fs::create_dir_all(&bin).unwrap();
+            let php = bin.join("php");
+            fs::write(&php, "#!/bin/sh\necho ok\n").unwrap();
+            let mut perms = fs::metadata(&php).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&php, perms).unwrap();
+        };
+
+        make_ver("8.4.29");
+        // Real directory named `8.3` must not be clobbered.
+        fs::create_dir_all(paths.version_dir("8.3")).unwrap();
+
+        paths.sync_minor_symlinks().unwrap();
+        assert_eq!(
+            fs::read_link(paths.versions_dir().join("8.4")).unwrap(),
+            PathBuf::from("8.4.29")
+        );
+        assert!(!fs::symlink_metadata(paths.versions_dir().join("8.3"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(paths.list_installed_versions().unwrap().len(), 1);
+
+        // Installing 8.4.30 updates the symlink to 8.4.30.
+        make_ver("8.4.30");
+        paths.sync_minor_symlinks().unwrap();
+        assert_eq!(
+            fs::read_link(paths.versions_dir().join("8.4")).unwrap(),
+            PathBuf::from("8.4.30")
+        );
+        assert_eq!(paths.list_installed_versions().unwrap().len(), 2);
+
+        // Removing all 8.4.x installs cleans up the stale symlink.
+        fs::remove_dir_all(paths.version_dir("8.4.29")).unwrap();
+        fs::remove_dir_all(paths.version_dir("8.4.30")).unwrap();
+        paths.sync_minor_symlinks().unwrap();
+        assert!(!paths.versions_dir().join("8.4").exists());
     }
 }

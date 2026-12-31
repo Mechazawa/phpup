@@ -230,6 +230,7 @@ Override the root directory anytime with `PHPUP_ROOT`.
 ├── config.toml              # settings and build profiles
 ├── default                  # global default version
 ├── current -> versions/...  # symlink to default version
+├── versions/<minor>         # stable symlink to latest patch (e.g. 8.4 -> 8.4.29) for IDEs
 ├── versions/<name>/
 │   ├── manifest.toml        # saved build config, extensions, and user ini
 │   ├── bin/                 # php, phpize, php-config

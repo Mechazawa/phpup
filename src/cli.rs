@@ -689,6 +689,7 @@ pub fn run() -> Result<()> {
                     fs::remove_dir_all(&dir)
                         .with_context(|| format!("Failed to remove {}", dir.display()))?;
                 }
+                let _ = paths.sync_minor_symlinks();
                 if paths.default_version()?.as_deref() == Some(resolved.as_str()) {
                     shell::set_default_version(&paths, "system")?;
                 }
@@ -1012,6 +1013,14 @@ pub fn run() -> Result<()> {
             if mp.is_file() {
                 let m = InstallManifest::load(&mp)?;
                 println!("  Version:  {}", m.version);
+                if let Ok(pv) = m.version.parse::<crate::semver::PhpVersion>() {
+                    let minor_link = paths.versions_dir().join(pv.minor_series());
+                    if fs::symlink_metadata(&minor_link)
+                        .is_ok_and(|meta| meta.file_type().is_symlink())
+                    {
+                        println!("  Stable:   {}", minor_link.join("bin/php").display());
+                    }
+                }
                 println!(
                     "  Built:    {}",
                     m.installed_at.strftime("%Y-%m-%d %H:%M UTC")

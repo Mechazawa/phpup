@@ -962,6 +962,7 @@ pub fn install_php(
     }
 
     let final_manifest = InstallManifest::load(&paths.version_manifest(&plan.install_name))?;
+    let _ = paths.sync_minor_symlinks();
     eprintln!(
         "{} Installed PHP {} as {} ({})",
         style("✓").green().bold(),
@@ -1689,6 +1690,7 @@ pub fn upgrade_versions(
                     println!("  Removed old installation: {name}");
                 }
             }
+            let _ = paths.sync_minor_symlinks();
         }
     }
 
