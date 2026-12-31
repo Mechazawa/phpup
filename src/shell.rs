@@ -363,7 +363,7 @@ function __phpup_prompt
     if set -q PHPUP_ACTIVE; and test -n "$PHPUP_ACTIVE"
         set ver "$PHPUP_ACTIVE"
     else if test -r "$PHPUP_ROOT/default"
-        read -l ver < "$PHPUP_ROOT/default"
+        read ver < "$PHPUP_ROOT/default"
     end
     if test -n "$ver"; and test "$ver" != "system"
         printf '[php:%s]' "$ver"
@@ -422,6 +422,8 @@ mod tests {
         assert!(fish.contains("set -l tmpdir /tmp"));
         assert!(fish.contains("fish_add_path --path --prepend"));
         assert!(fish.contains("; and test -s"));
+        assert!(fish.contains("read ver < \"$PHPUP_ROOT/default\""));
+        assert!(!fish.contains("read -l ver"));
     }
 
     #[test]
