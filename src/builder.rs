@@ -512,7 +512,7 @@ fn validate_sapis(sapis: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn print_build_plan(plan: &BuildPlan) {
+pub fn print_build_plan(plan: &BuildPlan, verbose: bool) {
     println!(
         "{} PHP {} as {}",
         style("Build plan:").bold(),
@@ -574,10 +574,25 @@ pub fn print_build_plan(plan: &BuildPlan) {
     if !plan.lib_paths.is_empty() {
         println!("  Lib dirs:   {}", plan.lib_paths.join(", "));
     }
-    if !plan.build_env.is_empty() {
-        println!("  Env:");
-        for (k, v) in &plan.build_env {
-            println!("    {k}={v}");
+    if verbose {
+        if !plan.build_env.is_empty() {
+            println!("  Env:");
+            for (k, v) in &plan.build_env {
+                println!("    {k}={v}");
+            }
+        }
+    } else {
+        if !plan.user_env.is_empty() {
+            println!("  User env:");
+            for (k, v) in &plan.user_env {
+                println!("    {k}={v}");
+            }
+        }
+        if !plan.build_env.is_empty() {
+            println!(
+                "  Env:        {} variable(s) auto-configured (pass -v to inspect)",
+                plan.build_env.len()
+            );
         }
     }
     println!("  Configure:");
@@ -780,7 +795,7 @@ pub fn install_php(
     let plan = prepare_build_plan(paths, cfg, opts)?;
 
     if opts.dry_run {
-        print_build_plan(&plan);
+        print_build_plan(&plan, opts.verbose);
         return Ok(manifest_from_plan(&plan, Vec::new()));
     }
 

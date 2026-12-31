@@ -810,11 +810,38 @@ fn cli_install_dry_run_and_doctor_honor_lib_dirs() {
         dry_txt.contains(&format!("Lib dirs:   {prefix_str}")),
         "got: {dry_txt}"
     );
-    assert!(dry_txt.contains("PKG_CONFIG_PATH="), "got: {dry_txt}");
-    assert!(dry_txt.contains("LDFLAGS="), "got: {dry_txt}");
-    assert!(dry_txt.contains("-Wl,-rpath,"), "got: {dry_txt}");
-    assert!(dry_txt.contains("CPPFLAGS="), "got: {dry_txt}");
-    assert!(dry_txt.contains("PATH="), "got: {dry_txt}");
+    assert!(
+        dry_txt.contains("auto-configured (pass -v to inspect)"),
+        "got: {dry_txt}"
+    );
+    assert!(!dry_txt.contains("PKG_CONFIG_PATH="), "got: {dry_txt}");
+
+    let verbose_dry = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args([
+            "install",
+            "8.4.0RC1",
+            "--lib-dir",
+            &prefix_str,
+            "--dry-run",
+            "-v",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verbose_dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verbose_dry.stderr)
+    );
+    let verbose_txt = String::from_utf8_lossy(&verbose_dry.stdout);
+    assert!(
+        verbose_txt.contains("PKG_CONFIG_PATH="),
+        "got: {verbose_txt}"
+    );
+    assert!(verbose_txt.contains("LDFLAGS="), "got: {verbose_txt}");
+    assert!(verbose_txt.contains("-Wl,-rpath,"), "got: {verbose_txt}");
+    assert!(verbose_txt.contains("CPPFLAGS="), "got: {verbose_txt}");
+    assert!(verbose_txt.contains("PATH="), "got: {verbose_txt}");
 
     fs::write(
         root.path().join("config.toml"),
