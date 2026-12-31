@@ -917,7 +917,7 @@ pub fn run() -> Result<()> {
                     "{}",
                     style(format!(
                         "Release cache updated: {} UTC",
-                        cache.fetched_at.format("%Y-%m-%d %H:%M")
+                        cache.fetched_at.strftime("%Y-%m-%d %H:%M")
                     ))
                     .dim()
                 );
@@ -989,7 +989,7 @@ pub fn run() -> Result<()> {
                 println!("  Version:  {}", m.version);
                 println!(
                     "  Built:    {}",
-                    m.installed_at.format("%Y-%m-%d %H:%M UTC")
+                    m.installed_at.strftime("%Y-%m-%d %H:%M UTC")
                 );
                 if let Some(ref p) = m.profile {
                     println!("  Profile:  {p}");

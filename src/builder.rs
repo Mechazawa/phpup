@@ -8,8 +8,8 @@ use std::thread;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
-use chrono::Utc;
 use console::style;
+use jiff::Timestamp;
 
 use crate::config::{BuildProfile, GlobalConfig, InstallManifest, SourceInfo};
 use crate::ext::{self, ExtInstallOptions};
@@ -652,7 +652,7 @@ pub fn install_php(
         log_file,
         "=== phpup build log for {} ({}) ===",
         plan.install_name,
-        Utc::now().to_rfc3339()
+        Timestamp::now()
     )?;
 
     let (source_url, expected_sha256) = match &plan.resolved.source {
@@ -795,7 +795,7 @@ fn manifest_from_plan(
         name: plan.install_name.clone(),
         version: plan.resolved.version.to_string(),
         source: plan.resolved.source.clone(),
-        installed_at: Utc::now(),
+        installed_at: Timestamp::now(),
         profile: plan.profile_name.clone(),
         sapis: plan.sapis.clone(),
         variants: plan.enabled_variants.iter().cloned().collect(),

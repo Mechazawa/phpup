@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::paths::PhpUpPaths;
@@ -264,7 +264,7 @@ pub struct InstallManifest {
     pub name: String,
     pub version: String,
     pub source: SourceInfo,
-    pub installed_at: DateTime<Utc>,
+    pub installed_at: Timestamp,
     #[serde(default)]
     pub profile: Option<String>,
     #[serde(default = "default_sapis")]
@@ -406,7 +406,7 @@ mod tests {
                 url: "https://www.php.net/distributions/php-8.4.5.tar.xz".to_owned(),
                 sha256: Some("abc123".to_owned()),
             },
-            installed_at: Utc::now(),
+            installed_at: Timestamp::now(),
             profile: Some("default".to_owned()),
             sapis: vec!["cli".to_owned(), "fpm".to_owned()],
             variants: vec!["intl".to_owned(), "openssl".to_owned()],
@@ -438,6 +438,28 @@ mod tests {
         assert_eq!(
             profile.ini.get("memory_limit").map(String::as_str),
             Some("512M")
+        );
+    }
+
+    #[test]
+    fn deserializes_legacy_chrono_rfc3339_timestamp() {
+        let toml_text = r#"
+name = "8.4.5"
+version = "8.4.5"
+installed_at = "2025-03-14T12:34:56.789012345Z"
+
+[source]
+type = "release"
+version = "8.4.5"
+url = "https://www.php.net/distributions/php-8.4.5.tar.xz"
+"#;
+        let loaded: InstallManifest = toml::from_str(toml_text).unwrap();
+        assert_eq!(
+            loaded
+                .installed_at
+                .strftime("%Y-%m-%d %H:%M UTC")
+                .to_string(),
+            "2025-03-14 12:34 UTC"
         );
     }
 }

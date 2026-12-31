@@ -6,9 +6,9 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Utc};
 use console::{style, Term};
 use indicatif::{ProgressBar, ProgressStyle};
+use jiff::Timestamp;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,7 +39,7 @@ pub struct PhpRelease {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseCache {
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
     pub releases: Vec<PhpRelease>,
 }
 
@@ -70,8 +70,8 @@ impl ReleaseCache {
     }
 
     pub fn is_stale(&self, ttl_hours: u64) -> bool {
-        let age = Utc::now().signed_duration_since(self.fetched_at);
-        age.num_seconds() < 0 || age.num_seconds() as u64 >= ttl_hours.saturating_mul(3600)
+        let age = Timestamp::now().duration_since(self.fetched_at);
+        age.as_secs() < 0 || age.as_secs() as u64 >= ttl_hours.saturating_mul(3600)
     }
 
     pub fn sorted_releases(&self) -> Vec<&PhpRelease> {
@@ -243,7 +243,7 @@ pub fn fetch_remote_releases(client: &Client) -> Result<ReleaseCache> {
     let mut releases: Vec<PhpRelease> = by_version.into_values().collect();
     releases.sort_by(|a, b| b.version.cmp(&a.version));
     Ok(ReleaseCache {
-        fetched_at: Utc::now(),
+        fetched_at: Timestamp::now(),
         releases,
     })
 }
@@ -274,7 +274,7 @@ pub fn load_or_fetch_releases(
             if let Some(stale) = cached {
                 eprintln!(
                     "warning: failed to refresh release list ({err}); using cached data from {}",
-                    stale.fetched_at.format("%Y-%m-%d %H:%M UTC")
+                    stale.fetched_at.strftime("%Y-%m-%d %H:%M UTC")
                 );
                 Ok(stale)
             } else {

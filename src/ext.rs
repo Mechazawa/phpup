@@ -1210,18 +1210,43 @@ fn find_config_m4_dir(root: &Path) -> Option<(PathBuf, String)> {
 
 pub fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut in_target = false;
+    let mut buf = String::new();
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) if e.name().as_ref() == tag.as_bytes() => {
+            Ok(Event::Start(e)) if e.name().as_ref() == tag => {
                 in_target = true;
+                buf.clear();
             }
             Ok(Event::Text(e)) if in_target => {
-                return e.unescape().ok().map(std::borrow::Cow::into_owned);
+                buf.push_str(&e.xml10_content());
             }
-            Ok(Event::End(e)) if e.name().as_ref() == tag.as_bytes() => {
-                in_target = false;
+            Ok(Event::CData(e)) if in_target => {
+                buf.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(e)) if in_target => {
+                if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    buf.push(ch);
+                } else {
+                    match e.xml10_content().as_ref() {
+                        "amp" => buf.push('&'),
+                        "lt" => buf.push('<'),
+                        "gt" => buf.push('>'),
+                        "quot" => buf.push('"'),
+                        "apos" => buf.push('\''),
+                        other => {
+                            buf.push('&');
+                            buf.push_str(other);
+                            buf.push(';');
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == tag => {
+                if in_target {
+                    let trimmed = buf.trim();
+                    return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
             }
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}
@@ -1275,10 +1300,10 @@ mod tests {
 
     #[test]
     fn extracts_pecl_xml_tags() {
-        let xml = r"<r><p>redis</p><g>https://pecl.php.net/get/redis-6.4.0</g></r>";
+        let xml = r"<r><p>redis</p><g>https://pecl.php.net/get/redis-6.4.0?a=1&amp;b=2</g></r>";
         assert_eq!(
             extract_xml_tag(xml, "g").as_deref(),
-            Some("https://pecl.php.net/get/redis-6.4.0")
+            Some("https://pecl.php.net/get/redis-6.4.0?a=1&b=2")
         );
     }
 

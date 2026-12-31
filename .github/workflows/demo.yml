@@ -1,0 +1,48 @@
+name: Demo GIF
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    name: Render VHS terminal demo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build phpup release binary
+        run: |
+          cargo build --release --locked
+          echo "$GITHUB_WORKSPACE/target/release" >> "$GITHUB_PATH"
+
+      - name: Install VHS v2, ffmpeg, and JetBrains Mono
+        run: |
+          curl -fsSL https://github.com/charmbracelet/vhs/releases/download/v2.0.1/vhs_2.0.1_Linux_x86_64.tar.gz -o /tmp/vhs.tar.gz
+          tar -xzf /tmp/vhs.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/vhs_2.0.1_Linux_x86_64/vhs /usr/local/bin/vhs
+          rm -rf /tmp/vhs.tar.gz /tmp/vhs_2.0.1_Linux_x86_64
+          sudo apt-get update -qq
+          pkgs="fonts-jetbrains-mono"
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            pkgs="$pkgs ffmpeg"
+          fi
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs
+          fc-cache -f
+
+      - name: Render assets/demo.gif
+        run: |
+          sudo mkdir -p /home/dev
+          sudo chown "$(id -u):$(id -g)" /home/dev
+          DEMO_HOME=/home/dev vhs assets/demo.tape
+          ls -lh assets/demo.gif
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: demo-gif
+          path: assets/demo.gif
+          if-no-files-found: error
