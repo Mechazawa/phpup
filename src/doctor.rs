@@ -162,18 +162,19 @@ pub fn run_doctor(
             let default_prof = cfg.get_profile(&cfg.default_profile);
             (
                 format!("profile '{}'", cfg.default_profile),
-                default_prof.map_or_default(|p| p.variants.iter().cloned().collect()),
-                default_prof.map_or_default(|p| p.lib_paths.clone()),
-                default_prof.map_or_default(|p| p.env.clone()),
+                default_prof
+                    .map_or_else(Default::default, |p| p.variants.iter().cloned().collect()),
+                default_prof.map_or_else(Default::default, |p| p.lib_paths.clone()),
+                default_prof.map_or_else(Default::default, |p| p.env.clone()),
             )
         }
     } else {
         let default_prof = cfg.get_profile(&cfg.default_profile);
         (
             format!("profile '{}'", cfg.default_profile),
-            default_prof.map_or_default(|p| p.variants.iter().cloned().collect()),
-            default_prof.map_or_default(|p| p.lib_paths.clone()),
-            default_prof.map_or_default(|p| p.env.clone()),
+            default_prof.map_or_else(Default::default, |p| p.variants.iter().cloned().collect()),
+            default_prof.map_or_else(Default::default, |p| p.lib_paths.clone()),
+            default_prof.map_or_else(Default::default, |p| p.env.clone()),
         )
     };
 
@@ -262,7 +263,7 @@ pub fn run_doctor(
     );
     let extra_pc_paths: Vec<std::path::PathBuf> = env_map
         .get("PKG_CONFIG_PATH")
-        .map_or_default(|s| env::split_paths(s).collect());
+        .map_or_else(Default::default, |s| env::split_paths(s).collect());
     let extra_include_dirs =
         crate::platform::extract_include_dirs(env_map.get("CPPFLAGS").map(String::as_str));
 

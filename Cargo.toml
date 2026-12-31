@@ -2,6 +2,7 @@
 name = "phpup"
 version = "1.1.1"
 edition = "2021"
+rust-version = "1.89"
 description = "A fast, declarative PHP version and extension manager for macOS and Linux"
 license = "MIT"
 repository = "https://github.com/Mechazawa/phpup"

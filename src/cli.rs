@@ -1150,7 +1150,7 @@ pub fn run() -> Result<()> {
         Commands::Variants => {
             let default_set: std::collections::BTreeSet<String> = cfg
                 .get_profile(&cfg.default_profile)
-                .map_or_default(|p| p.variants.iter().cloned().collect());
+                .map_or_else(Default::default, |p| p.variants.iter().cloned().collect());
             println!(
                 "{} (* = enabled in default profile '{}')",
                 style("Available variants").bold(),
@@ -1272,7 +1272,7 @@ pub fn run() -> Result<()> {
                 let prof = cfg.get_profile(&name).ok_or_else(|| {
                     let candidates: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
                     let hint = ui::suggest_closest(&name, &candidates)
-                        .map_or_default(|s| format!(" Did you mean '{s}'?"));
+                        .map_or_else(String::new, |s| format!(" Did you mean '{s}'?"));
                     anyhow!("Profile '{name}' not found.{hint}")
                 })?;
                 print!("{}", toml::to_string_pretty(prof)?);

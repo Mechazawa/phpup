@@ -162,7 +162,7 @@ pub fn resolve_base_profile(
     let profile = cfg.get_profile(name).cloned().ok_or_else(|| {
         let candidates: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
         let hint = ui::suggest_closest(name, &candidates)
-            .map_or_default(|s| format!(" Did you mean '{s}'?"));
+            .map_or_else(String::new, |s| format!(" Did you mean '{s}'?"));
         anyhow!(
             "Profile '{name}' not found in {}.{hint}",
             paths.config_file().display()
@@ -275,7 +275,7 @@ pub fn prepare_build_plan(
         let norm = normalize_variant_name(raw);
         if variants::find_variant(&norm).is_none() {
             let hint = ui::suggest_closest(&norm, &valid_names)
-                .map_or_default(|s| format!(" Did you mean '{s}'?"));
+                .map_or_else(String::new, |s| format!(" Did you mean '{s}'?"));
             return Err(anyhow!("Unknown variant '{raw}'.{hint}"));
         }
     }
@@ -482,7 +482,7 @@ pub fn preflight_check(plan: &BuildPlan, probe: &PlatformProbe) -> PreflightRepo
     let extra_pc_paths: Vec<PathBuf> = plan
         .build_env
         .get("PKG_CONFIG_PATH")
-        .map_or_default(|s| std::env::split_paths(s).collect());
+        .map_or_else(Default::default, |s| std::env::split_paths(s).collect());
     let extra_include_dirs =
         crate::platform::extract_include_dirs(plan.build_env.get("CPPFLAGS").map(String::as_str));
 
@@ -1615,7 +1615,7 @@ pub fn upgrade_versions(
                             && r.version.minor > current_ver.minor
                             && !r.version.is_prerelease()
                     })
-                    .map_or_default(|r| {
+                    .map_or_else(String::new, |r| {
                         format!(
                             " ({}.{} available with --minor)",
                             r.version.major, r.version.minor

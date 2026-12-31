@@ -87,7 +87,9 @@ impl PlatformProbe {
         } else {
             None
         };
-        let brew_opt_entries = brew_prefix.as_deref().map_or_default(scan_brew_opt_entries);
+        let brew_opt_entries = brew_prefix
+            .as_deref()
+            .map_or_else(BTreeMap::new, scan_brew_opt_entries);
         let pkg_manager = detect_package_manager(os, brew_prefix.is_some());
         let multiarch_libdir = if os == OsKind::Linux {
             detect_multiarch_libdir()
