@@ -86,6 +86,9 @@ phpup variants                                     # list available variants
 phpup upgrade 8.4                                  # rebuild latest 8.4.x from manifest
 phpup upgrade --all --keep-old                     # upgrade all, keep old patches
 phpup upgrade 8.4 --minor                          # allow minor bump within 8.x
+phpup rebuild                                      # recompile active version in place
+phpup rebuild --broken                             # recompile only broken installs (e.g. after brew/pacman upgrade)
+phpup rebuild --all                                # recompile every installed version
 phpup uninstall 8.3.12 --keep-ini                  # remove and archive user ini
 ```
 

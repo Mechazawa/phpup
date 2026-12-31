@@ -549,3 +549,145 @@ enabled = false
     assert!(dry_txt.contains("Build plan:"), "got: {dry_txt}");
     assert!(dry_txt.contains("./configure"), "got: {dry_txt}");
 }
+
+#[test]
+fn cli_rebuild_broken_and_doctor_health_checks() {
+    let root = TempDir::new().unwrap();
+    let make_bin = |dir: &Path, name: &str, body: &str| {
+        fs::create_dir_all(dir).unwrap();
+        let p = dir.join(name);
+        fs::write(&p, body).unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+    };
+    let make_manifest = |name: &str, ver: &str| {
+        let dir = root.path().join("versions").join(name);
+        let m = format!(
+            r#"name = "{name}"
+version = "{ver}"
+installed_at = "2026-12-31T00:00:00Z"
+profile = "default"
+sapis = ["cli"]
+variants = ["openssl"]
+disabled_variants = []
+configure_args = []
+production_ini = false
+static_build = false
+
+[source]
+type = "github"
+repo = "php/php-src"
+reference = "php-{ver}"
+url = "https://github.com/php/php-src/archive/php-{ver}.tar.gz"
+
+[env]
+
+[ini]
+
+[[extensions]]
+name = "redis"
+spec = "redis@6.4.0"
+version = "6.4.0"
+source = "pecl"
+zend = false
+enabled = true
+"#
+        );
+        fs::write(dir.join("manifest.toml"), m).unwrap();
+    };
+
+    // 8.4.5: healthy php + php-fpm
+    let d84 = root.path().join("versions/8.4.5");
+    make_bin(
+        &d84.join("bin"),
+        "php",
+        "#!/bin/sh\necho 'PHP 8.4.5 (cli)'\n",
+    );
+    make_bin(
+        &d84.join("sbin"),
+        "php-fpm",
+        "#!/bin/sh\necho 'PHP 8.4.5 (fpm-fcgi)'\n",
+    );
+    make_manifest("8.4.5", "8.4.5");
+
+    // 8.3.12: broken shared library (exit 127)
+    let d83 = root.path().join("versions/8.3.12");
+    make_bin(
+        &d83.join("bin"),
+        "php",
+        "#!/bin/sh\necho 'error while loading shared libraries: libicui18n.so.75' >&2\nexit 127\n",
+    );
+    make_manifest("8.3.12", "8.3.12");
+
+    // 8.2.20: exits 0 with extension startup warning
+    let d82 = root.path().join("versions/8.2.20");
+    make_bin(
+        &d82.join("bin"),
+        "php",
+        "#!/bin/sh\necho \"PHP Warning: PHP Startup: Unable to load dynamic library 'imagick.so'\" >&2\necho 'PHP 8.2.20 (cli)'\n",
+    );
+    make_manifest("8.2.20", "8.2.20");
+
+    // doctor reports 8.3.12 and 8.2.20 as broken and suggests `phpup rebuild --broken`
+    let doc_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success());
+    let doc_txt = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(doc_txt.contains("Installed PHP health"), "got: {doc_txt}");
+    assert!(doc_txt.contains("8.3.12"), "got: {doc_txt}");
+    assert!(doc_txt.contains("8.2.20"), "got: {doc_txt}");
+    assert!(doc_txt.contains("phpup rebuild --broken"), "got: {doc_txt}");
+
+    // rebuild --broken --dry-run plans only 8.3.12 and 8.2.20 (skips healthy 8.4.5)
+    let brk_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["rebuild", "--broken", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        brk_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&brk_out.stderr)
+    );
+    let brk_txt = String::from_utf8_lossy(&brk_out.stdout);
+    assert!(brk_txt.contains("Rebuilding 8.3.12"), "got: {brk_txt}");
+    assert!(brk_txt.contains("Rebuilding 8.2.20"), "got: {brk_txt}");
+    assert!(!brk_txt.contains("Rebuilding 8.4.5"), "got: {brk_txt}");
+    assert!(brk_txt.contains("redis@6.4.0"), "got: {brk_txt}");
+
+    // rebuild --all --dry-run plans all 3 versions
+    let all_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["rebuild", "--all", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        all_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let all_txt = String::from_utf8_lossy(&all_out.stdout);
+    assert!(all_txt.contains("Rebuilding 8.4.5"), "got: {all_txt}");
+    assert!(all_txt.contains("Rebuilding 8.3.12"), "got: {all_txt}");
+    assert!(all_txt.contains("Rebuilding 8.2.20"), "got: {all_txt}");
+
+    // rebuild --broken when only healthy install exists exits 0 cleanly
+    let healthy_root = TempDir::new().unwrap();
+    let dh = healthy_root.path().join("versions/8.4.5");
+    make_bin(
+        &dh.join("bin"),
+        "php",
+        "#!/bin/sh\necho 'PHP 8.4.5 (cli)'\n",
+    );
+    let ok_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", healthy_root.path())
+        .args(["rebuild", "--broken"])
+        .output()
+        .unwrap();
+    assert!(ok_out.status.success());
+    assert!(String::from_utf8_lossy(&ok_out.stdout).contains("healthy"));
+}

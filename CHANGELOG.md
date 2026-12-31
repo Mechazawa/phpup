@@ -4,6 +4,12 @@ All notable changes to `phpup` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`phpup rebuild` (`[version]`, `--all`, `--broken`)** to recompile installed PHP versions in place against current system/Homebrew libraries after `brew upgrade` or `pacman -Syu`, preserving `manifest.toml` settings, extensions, and restarting running FPM instances.
+- **Installed PHP health checks in `phpup doctor`** detecting broken shared-library links and extension startup failures and suggesting `phpup rebuild --broken`.
+
 ## [1.0.0] - 2026-12-31
 
 ### Added

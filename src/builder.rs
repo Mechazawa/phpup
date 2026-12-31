@@ -190,7 +190,7 @@ pub fn prepare_build_plan(
     cfg: &GlobalConfig,
     opts: &InstallOptions,
 ) -> Result<BuildPlan> {
-    let (profile_name, mut base, mut extensions) =
+    let (mut profile_name, mut base, mut extensions) =
         resolve_base_profile(paths, cfg, opts.profile.as_deref(), opts.from.as_deref())?;
 
     let inferred_spec = match (&opts.spec, &opts.from) {
@@ -226,6 +226,18 @@ pub fn prepare_build_plan(
         .clone()
         .unwrap_or_else(|| resolved.default_name.clone());
     paths::validate_version_name(&install_name)?;
+    // Preserve the original profile label when rebuilding an existing installation in place.
+    if let Some(ref from) = opts.from {
+        if !Path::new(from).is_file() {
+            if let Ok(Some(resolved_from)) = paths.resolve_installed_name(from) {
+                if resolved_from == install_name {
+                    if let Ok(m) = InstallManifest::load(&paths.version_manifest(&resolved_from)) {
+                        profile_name = m.profile;
+                    }
+                }
+            }
+        }
+    }
     let prefix = paths.version_dir(&install_name);
 
     let sapis = opts
@@ -1095,6 +1107,244 @@ pub fn extract_tarball_into(tarball: &Path, dest: &Path) -> Result<PathBuf> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallHealth {
+    Healthy,
+    Broken { reasons: Vec<String> },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RebuildOptions {
+    pub target: Option<String>,
+    pub all: bool,
+    pub broken: bool,
+    pub jobs: Option<usize>,
+    pub dry_run: bool,
+    pub no_preflight: bool,
+    pub verbose: bool,
+}
+
+fn spec_from_source(source: &SourceInfo) -> String {
+    match source {
+        SourceInfo::Release { version, .. } => version.clone(),
+        SourceInfo::Github {
+            repo, reference, ..
+        } => format!("github:{repo}@{reference}"),
+        SourceInfo::Url { url } => url.clone(),
+    }
+}
+
+fn is_library_load_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("unable to load dynamic library")
+        || lower.contains("failed loading ")
+        || lower.contains("library not loaded:")
+        || lower.contains("cannot open shared object file")
+        || lower.contains("symbol not found:")
+        || lower.contains("undefined symbol:")
+}
+
+/// Probe an installed PHP version's `cli` and `fpm` binaries for missing shared libraries
+/// or extension startup failures (common after `brew upgrade` or `pacman -Syu`).
+pub fn check_install_health(paths: &PhpUpPaths, version_name: &str) -> InstallHealth {
+    let bins = [
+        ("php", paths.version_php_bin(version_name)),
+        ("php-fpm", paths.version_fpm_bin(version_name)),
+    ];
+    let mut checked_any = false;
+    let mut reasons: Vec<String> = Vec::new();
+
+    for (label, bin) in bins {
+        if !bin.is_file() {
+            continue;
+        }
+        checked_any = true;
+        match Command::new(&bin).arg("-v").output() {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if !out.status.success() {
+                    let detail = stderr
+                        .lines()
+                        .chain(stdout.lines())
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("unknown error");
+                    let msg = format!("{label} failed ({}): {detail}", out.status);
+                    if !reasons.contains(&msg) {
+                        reasons.push(msg);
+                    }
+                }
+                for line in stderr.lines().chain(stdout.lines()) {
+                    let trimmed = line.trim();
+                    if is_library_load_error(trimmed) {
+                        let msg = format!("{label}: {trimmed}");
+                        if !reasons.contains(&msg) {
+                            reasons.push(msg);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                reasons.push(format!("{label} failed to execute: {err}"));
+            }
+        }
+    }
+
+    if !checked_any {
+        return InstallHealth::Broken {
+            reasons: vec!["neither bin/php nor sbin/php-fpm exists".to_owned()],
+        };
+    }
+
+    if reasons.is_empty() {
+        InstallHealth::Healthy
+    } else {
+        InstallHealth::Broken { reasons }
+    }
+}
+
+pub fn rebuild_versions(
+    paths: &PhpUpPaths,
+    cfg: &GlobalConfig,
+    opts: &RebuildOptions,
+) -> Result<()> {
+    let installed = paths.list_installed_versions()?;
+    if installed.is_empty() {
+        return Err(anyhow!("No PHP versions installed."));
+    }
+
+    let targets: Vec<String> = if opts.all {
+        installed.iter().map(|i| i.name.clone()).collect()
+    } else if opts.broken {
+        let mut broken = Vec::new();
+        for entry in &installed {
+            match check_install_health(paths, &entry.name) {
+                InstallHealth::Healthy => {}
+                InstallHealth::Broken { reasons } => {
+                    println!(
+                        "{} {} is broken:",
+                        style("!").yellow().bold(),
+                        style(&entry.name).bold()
+                    );
+                    for r in reasons {
+                        println!("    {r}");
+                    }
+                    broken.push(entry.name.clone());
+                }
+            }
+        }
+        if broken.is_empty() {
+            println!(
+                "{} All {} installed PHP version(s) are healthy — nothing to rebuild.",
+                style("✓").green().bold(),
+                installed.len()
+            );
+            return Ok(());
+        }
+        broken
+    } else if let Some(ref t) = opts.target {
+        let resolved = paths
+            .resolve_installed_name(t)?
+            .ok_or_else(|| anyhow!("PHP version '{t}' is not installed"))?;
+        if resolved == "system" {
+            return Err(anyhow!("Cannot rebuild 'system' PHP"));
+        }
+        vec![resolved]
+    } else {
+        vec![paths.require_active_or_selected(None)?]
+    };
+
+    let multi = targets.len() > 1;
+    if multi {
+        println!(
+            "{} Rebuilding {} PHP installation(s): {}",
+            style("==>").cyan().bold(),
+            targets.len(),
+            targets.join(", ")
+        );
+    }
+
+    let mut succeeded = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+
+    for name in &targets {
+        let manifest_path = paths.version_manifest(name);
+        if !manifest_path.is_file() {
+            let msg = format!("Skipping '{name}' (no manifest.toml found)");
+            if multi {
+                eprintln!("{} {msg}", style("warning:").yellow().bold());
+                failed.push(name.clone());
+                continue;
+            }
+            return Err(anyhow!("{msg}"));
+        }
+        let manifest = InstallManifest::load(&manifest_path)?;
+        let was_fpm_running = !opts.dry_run && fpm::is_running(paths, name);
+
+        println!(
+            "{} Rebuilding {name} ({})...",
+            style("==>").cyan().bold(),
+            manifest.version
+        );
+
+        let install_opts = InstallOptions {
+            spec: Some(spec_from_source(&manifest.source)),
+            profile: None,
+            from: Some(name.clone()),
+            name: Some(manifest.name.clone()),
+            with: Vec::new(),
+            without: Vec::new(),
+            exts: Vec::new(),
+            sapis: None,
+            production: manifest.production_ini,
+            static_build: manifest.static_build,
+            jobs: opts.jobs,
+            keep_source: false,
+            dry_run: opts.dry_run,
+            force: true,
+            verbose: opts.verbose,
+            refresh: false,
+            no_preflight: opts.no_preflight,
+            extra_ini: BTreeMap::new(),
+            extra_configure_args: Vec::new(),
+        };
+
+        match install_php(paths, cfg, &install_opts) {
+            Ok(_) => {
+                succeeded += 1;
+                if was_fpm_running {
+                    if let Err(err) = fpm::start(paths, name) {
+                        eprintln!(
+                            "{} Rebuilt {name}, but failed to restart php-fpm: {err:#}",
+                            style("warning:").yellow().bold()
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                if !multi {
+                    return Err(err);
+                }
+                eprintln!(
+                    "{} Failed to rebuild {name}: {err:#}",
+                    style("✗").red().bold()
+                );
+                failed.push(name.clone());
+            }
+        }
+    }
+
+    if multi && !opts.dry_run {
+        println!("Rebuilt {succeeded}/{} PHP installation(s).", targets.len());
+        if !failed.is_empty() {
+            return Err(anyhow!("Failed to rebuild: {}", failed.join(", ")));
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpgradeOptions {
     pub target: Option<String>,
@@ -1320,5 +1570,93 @@ mod tests {
         assert_eq!(planned[0].spec, "xdebug@3.4.0");
         assert!(!planned[0].enabled);
         assert_eq!(planned[0].configure_args, vec!["--enable-xdebug-dev"]);
+    }
+
+    #[test]
+    fn spec_from_source_round_trips_all_variants() {
+        assert_eq!(
+            spec_from_source(&SourceInfo::Release {
+                version: "8.4.5".to_owned(),
+                url: "https://www.php.net/distributions/php-8.4.5.tar.xz".to_owned(),
+                sha256: None,
+            }),
+            "8.4.5"
+        );
+        assert_eq!(
+            spec_from_source(&SourceInfo::Github {
+                repo: "php/php-src".to_owned(),
+                reference: "master".to_owned(),
+                url: "https://github.com/php/php-src/archive/master.tar.gz".to_owned(),
+            }),
+            "github:php/php-src@master"
+        );
+        assert_eq!(
+            spec_from_source(&SourceInfo::Url {
+                url: "https://example.invalid/php-8.4.5.tar.xz".to_owned(),
+            }),
+            "https://example.invalid/php-8.4.5.tar.xz"
+        );
+    }
+
+    #[test]
+    fn check_install_health_detects_missing_libs_and_ext_warnings() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let write_exec = |path: &Path, body: &str| {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, body).unwrap();
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = PhpUpPaths::from_root(tmp.path());
+
+        write_exec(
+            &paths.version_php_bin("healthy"),
+            "#!/bin/sh\necho 'PHP 8.4.5 (cli)'\n",
+        );
+        write_exec(
+            &paths.version_fpm_bin("healthy"),
+            "#!/bin/sh\necho 'PHP 8.4.5 (fpm-fcgi)'\n",
+        );
+        assert_eq!(
+            check_install_health(&paths, "healthy"),
+            InstallHealth::Healthy
+        );
+
+        write_exec(
+            &paths.version_php_bin("bad-lib"),
+            "#!/bin/sh\necho 'error while loading shared libraries: libicui18n.so.75: cannot open shared object file' >&2\nexit 127\n",
+        );
+        assert!(matches!(
+            check_install_health(&paths, "bad-lib"),
+            InstallHealth::Broken { reasons } if reasons.iter().any(|r| r.contains("libicui18n.so.75"))
+        ));
+
+        write_exec(
+            &paths.version_php_bin("bad-ext"),
+            "#!/bin/sh\necho \"PHP Warning: PHP Startup: Unable to load dynamic library 'imagick.so'\" >&2\necho 'PHP 8.4.5 (cli)'\n",
+        );
+        assert!(matches!(
+            check_install_health(&paths, "bad-ext"),
+            InstallHealth::Broken { reasons } if reasons.iter().any(|r| r.contains("imagick.so"))
+        ));
+
+        write_exec(
+            &paths.version_php_bin("bad-fpm"),
+            "#!/bin/sh\necho 'PHP 8.4.5 (cli)'\n",
+        );
+        write_exec(
+            &paths.version_fpm_bin("bad-fpm"),
+            "#!/bin/sh\necho 'dyld: Library not loaded: /opt/homebrew/opt/icu4c/lib/libicui18n.75.dylib' >&2\nexit 134\n",
+        );
+        assert!(matches!(
+            check_install_health(&paths, "bad-fpm"),
+            InstallHealth::Broken { reasons } if reasons.iter().any(|r| r.contains("php-fpm"))
+        ));
     }
 }

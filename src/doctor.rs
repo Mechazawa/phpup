@@ -249,7 +249,8 @@ pub fn run_doctor(
     }
 
     println!("\n{}", style("Environment & shell").bold());
-    let installed_count = paths.list_installed_versions().map_or(0, |v| v.len());
+    let installed = paths.list_installed_versions().unwrap_or_default();
+    let installed_count = installed.len();
     let active = paths
         .active_version()
         .ok()
@@ -286,6 +287,30 @@ pub fn run_doctor(
             "  PATH hook:    {} (add `{hint}` to your shell profile)",
             style("not detected").yellow()
         );
+    }
+
+    let mut broken_installs = Vec::new();
+    for entry in &installed {
+        if let crate::builder::InstallHealth::Broken { reasons } =
+            crate::builder::check_install_health(paths, &entry.name)
+        {
+            broken_installs.push((entry.name.clone(), reasons));
+        }
+    }
+    if !installed.is_empty() {
+        if broken_installs.is_empty() {
+            println!("  Health:       {}", style("all OK").green());
+        } else {
+            println!("\n{}", style("Installed PHP health").bold());
+            for (name, reasons) in &broken_installs {
+                let first = reasons.first().map_or("failed to run", String::as_str);
+                println!("  {}  {:<12} ({first})", style("BROKEN").red().bold(), name);
+            }
+            println!(
+                "  Run `{}` to recompile broken installations against current libraries.",
+                style("phpup rebuild --broken").cyan()
+            );
+        }
     }
 
     if missing_packages.is_empty() {

@@ -123,6 +123,34 @@ pub enum Commands {
         verbose: bool,
     },
 
+    /// Recompile installed PHP version(s) in place against current system libraries
+    #[command(
+        after_help = "Examples:\n  phpup rebuild\n  phpup rebuild 8.4\n  phpup rebuild --all\n  phpup rebuild --broken\n  phpup rebuild --all --dry-run"
+    )]
+    Rebuild {
+        /// Installed version to rebuild (defaults to active version)
+        #[arg(conflicts_with_all = ["all", "broken"])]
+        target: Option<String>,
+        /// Rebuild every installed PHP version
+        #[arg(long, conflicts_with = "broken")]
+        all: bool,
+        /// Probe installed versions and rebuild only those with broken libraries or extensions
+        #[arg(long, conflicts_with = "all")]
+        broken: bool,
+        /// Number of parallel make jobs
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
+        /// Preview rebuild plan without compiling
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip upfront tool/library preflight dependency checks
+        #[arg(long)]
+        no_preflight: bool,
+        /// Stream full compiler output
+        #[arg(short = 'v', long)]
+        verbose: bool,
+    },
+
     /// Remove one or more installed PHP versions
     #[command(aliases = ["rm", "remove"])]
     Uninstall {
@@ -553,6 +581,30 @@ pub fn run() -> Result<()> {
                     allow_minor: minor,
                     keep_old,
                     dry_run,
+                    verbose,
+                },
+            )?;
+        }
+
+        Commands::Rebuild {
+            target,
+            all,
+            broken,
+            jobs,
+            dry_run,
+            no_preflight,
+            verbose,
+        } => {
+            builder::rebuild_versions(
+                &paths,
+                &cfg,
+                &builder::RebuildOptions {
+                    target,
+                    all,
+                    broken,
+                    jobs,
+                    dry_run,
+                    no_preflight,
                     verbose,
                 },
             )?;
