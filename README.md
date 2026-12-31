@@ -8,7 +8,7 @@ Install, switch, and upgrade PHP versions and extensions on macOS and Linux.
 - **Declarative installs** — saves each version's variants, extensions, library paths, and `php.ini` overrides for upgrades and rebuilds.
 - **Project-aware switching** — `phpup auto` reads `.phpup.toml`, `.php-version`, `.tool-versions`, `composer.lock`, and `composer.json`.
 
-Supports PHP **7.4+** (CLI and FPM).
+Supports PHP **7.4+** (CLI, FPM, and optional CGI).
 
 ![phpup demo](assets/demo.gif)
 
@@ -100,6 +100,7 @@ phpup install 8.4 --ext redis,xdebug/xdebug        # install extensions after bu
 phpup install 8.4 --name 8.4-zts --with zts        # custom install name
 phpup install 8.4 --from 8.3                       # copy setup from another install
 phpup install 8.4 --static --sapi cli              # static build
+phpup install 8.4 --sapi cli,fpm,cgi               # include php-cgi SAPI
 phpup install 7.4 --lib-dir /opt/openssl-1.1       # custom library prefix
 phpup install 8.4 --dry-run                        # preview flags and missing deps
 phpup install 8.4 --no-preflight                   # skip dependency check
@@ -172,8 +173,8 @@ phpup profile show default
 phpup profile save web --from 8.4
 
 phpup ini list [version]
-phpup ini path [--sapi cli|fpm] [--base]
-phpup ini edit [--sapi cli|fpm] [--base]
+phpup ini path [--sapi cli|fpm|cgi] [--base]
+phpup ini edit [--sapi cli|fpm|cgi] [--base]
 phpup ini set memory_limit 512M      # saved in conf.d and manifest.toml
 ```
 
