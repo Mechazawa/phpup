@@ -1013,3 +1013,102 @@ fn cli_ini_set_accepts_negative_values_without_double_dash() {
     let body = fs::read_to_string(&ini_path).unwrap();
     assert!(body.contains("memory_limit = -1"), "got: {body}");
 }
+
+#[test]
+fn cli_auto_hook_notifications_switch_revert_and_missing() {
+    let root = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core"]);
+    create_mock_php(root.path(), "8.3.12", "8.3.12", &["Core"]);
+    fs::write(root.path().join("default"), "8.4.5\n").unwrap();
+
+    // init fish emits flags and keeps stderr open when notify flags are set.
+    let init_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args([
+            "init",
+            "fish",
+            "--auto",
+            "--notify-switch",
+            "--notify-missing",
+        ])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+    let init_txt = String::from_utf8_lossy(&init_out.stdout);
+    assert!(
+        init_txt
+            .contains("phpup auto --quiet --notify-switch --notify-missing >/dev/null; or true"),
+        "got: {init_txt}"
+    );
+
+    let proj_83 = TempDir::new().unwrap();
+    fs::write(
+        proj_83.path().join("composer.json"),
+        r#"{ "require": { "php": "8.3.*" } }"#,
+    )
+    .unwrap();
+    let env_file = root.path().join("env.fish");
+    let switch_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_SHELL", "fish")
+        .env("PHPUP_ENV_FILE", &env_file)
+        .args(["auto", "--quiet", "--notify-switch", "--dir"])
+        .arg(proj_83.path())
+        .output()
+        .unwrap();
+    assert!(switch_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&switch_out.stderr).contains("switched to PHP 8.3.12"),
+        "got: {}",
+        String::from_utf8_lossy(&switch_out.stderr)
+    );
+
+    // Switching while already auto-active on 8.3.12 stays silent.
+    let same_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_SHELL", "fish")
+        .env("PHPUP_ENV_FILE", &env_file)
+        .env("PHPUP_ACTIVE", "8.3.12")
+        .env("PHPUP_AUTO_ACTIVE", "1")
+        .args(["auto", "--quiet", "--notify-switch", "--dir"])
+        .arg(proj_83.path())
+        .output()
+        .unwrap();
+    assert!(same_out.status.success());
+    assert_eq!(same_out.stderr, b"");
+
+    // Entering an unmatched project emits both revert and missing notices.
+    let proj_missing = TempDir::new().unwrap();
+    fs::write(
+        proj_missing.path().join("composer.json"),
+        r#"{ "require": { "php": "7.4.*" } }"#,
+    )
+    .unwrap();
+    let miss_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_SHELL", "fish")
+        .env("PHPUP_ENV_FILE", &env_file)
+        .env("PHPUP_ACTIVE", "8.3.12")
+        .env("PHPUP_AUTO_ACTIVE", "1")
+        .args([
+            "auto",
+            "--quiet",
+            "--notify-switch",
+            "--notify-missing",
+            "--dir",
+        ])
+        .arg(proj_missing.path())
+        .output()
+        .unwrap();
+    assert!(miss_out.status.success());
+    let miss_err = String::from_utf8_lossy(&miss_out.stderr);
+    assert!(
+        miss_err.contains("reverted to PHP 8.4.5"),
+        "got: {miss_err}"
+    );
+    assert!(
+        miss_err.contains("no installed PHP matches"),
+        "got: {miss_err}"
+    );
+    assert!(miss_err.contains("7.4.*"), "got: {miss_err}");
+}

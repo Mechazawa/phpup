@@ -22,6 +22,8 @@ pub struct AutoOptions {
     pub no_dev: bool,
     pub print_only: bool,
     pub quiet: bool,
+    pub notify_switch: bool,
+    pub notify_missing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +279,20 @@ pub fn find_missing_extensions(
     (missing_bundled, missing_external)
 }
 
+fn emit_revert_notice(prev: Option<&str>, fallback: Option<&str>) {
+    if prev == fallback {
+        return;
+    }
+    match fallback {
+        Some(v) if v != "system" => eprintln!(
+            "{} reverted to PHP {} (default)",
+            style("phpup:").dim(),
+            style(v).cyan()
+        ),
+        _ => eprintln!("{} reverted to system PHP", style("phpup:").dim()),
+    }
+}
+
 pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
     let start = match opts.dir {
         Some(ref d) => d.clone(),
@@ -287,8 +303,12 @@ pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
     let Some(det) = detection else {
         // When leaving a project directory via the shell `cd` hook, revert if phpup auto switched it.
         if opts.quiet && std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1") {
+            let prev = std::env::var("PHPUP_ACTIVE").ok();
             let fallback = paths.default_version()?;
             shell::write_env_file_if_requested_with_mode(paths, fallback.as_deref(), false)?;
+            if opts.notify_switch {
+                emit_revert_notice(prev.as_deref(), fallback.as_deref());
+            }
             return Ok(());
         }
         if !opts.quiet && !opts.print_only {
@@ -317,15 +337,41 @@ pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
     // Quiet mode (used by the shell `cd` hook) never makes network calls or installs anything.
     if opts.quiet {
         if let Some(m) = local_match {
-            let already_active = std::env::var("PHPUP_ACTIVE").ok().as_deref()
-                == Some(m.name.as_str())
+            let active_env = std::env::var("PHPUP_ACTIVE").ok().filter(|s| !s.is_empty());
+            let already_active = active_env.as_deref() == Some(m.name.as_str())
                 && std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1");
             if !already_active {
+                let effective_prev = active_env.or_else(|| paths.default_version().ok().flatten());
                 shell::write_env_file_if_requested_with_mode(paths, Some(&m.name), true)?;
+                if opts.notify_switch && effective_prev.as_deref() != Some(m.name.as_str()) {
+                    eprintln!(
+                        "{} switched to PHP {} ({})",
+                        style("phpup:").cyan(),
+                        style(&m.name).cyan().bold(),
+                        det.detected_files.join(", ")
+                    );
+                }
             }
-        } else if std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1") {
-            let fallback = paths.default_version()?;
-            shell::write_env_file_if_requested_with_mode(paths, fallback.as_deref(), false)?;
+        } else {
+            if std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1") {
+                let prev = std::env::var("PHPUP_ACTIVE").ok();
+                let fallback = paths.default_version()?;
+                shell::write_env_file_if_requested_with_mode(paths, fallback.as_deref(), false)?;
+                if opts.notify_switch {
+                    emit_revert_notice(prev.as_deref(), fallback.as_deref());
+                }
+            }
+            if opts.notify_missing {
+                let req = if det.constraints.is_empty() {
+                    "project constraints".to_owned()
+                } else {
+                    format_grouped_constraints(&det.constraints).join(", ")
+                };
+                eprintln!(
+                    "{} no installed PHP matches {req} — run `phpup install`",
+                    style("phpup:").yellow().bold()
+                );
+            }
         }
         return Ok(());
     }

@@ -209,6 +209,12 @@ pub enum Commands {
         /// Quiet mode for shell cd hooks (never makes network calls)
         #[arg(long)]
         quiet: bool,
+        /// Print a notice to stderr when --quiet switches or reverts PHP versions
+        #[arg(long)]
+        notify_switch: bool,
+        /// Print a notice to stderr when --quiet finds no matching installed PHP
+        #[arg(long)]
+        notify_missing: bool,
     },
 
     /// Run a command under a specific PHP version (or `auto`, or `--all`)
@@ -348,6 +354,12 @@ pub enum Commands {
         /// Define `__phpup_prompt` helper for shell prompts
         #[arg(long)]
         prompt: bool,
+        /// Print a notice when the --auto hook switches or reverts PHP versions
+        #[arg(long, requires = "auto")]
+        notify_switch: bool,
+        /// Print a notice when the --auto hook enters a project with no matching installed PHP
+        #[arg(long, requires = "auto")]
+        notify_missing: bool,
     },
 
     /// Update the phpup binary from GitHub Releases (verifies SHA-256 and provenance)
@@ -746,6 +758,8 @@ pub fn run() -> Result<()> {
             no_dev,
             print,
             quiet,
+            notify_switch,
+            notify_missing,
         } => {
             auto::run_auto(
                 &paths,
@@ -755,6 +769,8 @@ pub fn run() -> Result<()> {
                     no_dev,
                     print_only: print,
                     quiet,
+                    notify_switch,
+                    notify_missing,
                 },
             )?;
         }
@@ -1345,8 +1361,22 @@ pub fn run() -> Result<()> {
             shell,
             auto,
             prompt,
+            notify_switch,
+            notify_missing,
         } => {
-            print!("{}", shell::render_init_script(&paths, shell, auto, prompt));
+            print!(
+                "{}",
+                shell::render_init_script(
+                    &paths,
+                    shell,
+                    shell::InitOptions {
+                        auto_hook: auto,
+                        prompt,
+                        notify_switch,
+                        notify_missing,
+                    },
+                )
+            );
         }
 
         Commands::SelfUpdate {

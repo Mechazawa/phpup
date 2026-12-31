@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -186,14 +187,30 @@ pub fn rewrite_path(
     env::join_paths(entries).unwrap_or_else(|_| existing_path.to_os_string())
 }
 
-pub fn render_init_script(
-    paths: &PhpUpPaths,
-    shell: ShellKind,
-    auto_hook: bool,
-    prompt: bool,
-) -> String {
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct InitOptions {
+    pub auto_hook: bool,
+    pub prompt: bool,
+    pub notify_switch: bool,
+    pub notify_missing: bool,
+}
+
+pub fn render_init_script(paths: &PhpUpPaths, shell: ShellKind, opts: InitOptions) -> String {
     let root = paths.root().to_string_lossy();
     let esc_root = shell_escape_single(&root);
+    let mut hook_cmd = String::from("phpup auto --quiet");
+    if opts.notify_switch {
+        hook_cmd.push_str(" --notify-switch");
+    }
+    if opts.notify_missing {
+        hook_cmd.push_str(" --notify-missing");
+    }
+    if opts.notify_switch || opts.notify_missing {
+        hook_cmd.push_str(" >/dev/null");
+    } else {
+        hook_cmd.push_str(" >/dev/null 2>&1");
+    }
 
     match shell {
         ShellKind::Bash => {
@@ -225,25 +242,26 @@ phpup() {{
 }}
 "#
             );
-            if auto_hook {
-                s.push_str(
+            if opts.auto_hook {
+                let _ = write!(
+                    s,
                     r#"
 __phpup_last_dir=""
-__phpup_auto_hook() {
-  if [ "$PWD" != "${__phpup_last_dir:-}" ]; then
+__phpup_auto_hook() {{
+  if [ "$PWD" != "${{__phpup_last_dir:-}}" ]; then
     __phpup_last_dir="$PWD"
-    phpup auto --quiet >/dev/null 2>&1 || true
+    {hook_cmd} || true
   fi
-}
-case ";${PROMPT_COMMAND:-};" in
+}}
+case ";${{PROMPT_COMMAND:-}};" in
   *";__phpup_auto_hook;"*) ;;
-  *) PROMPT_COMMAND="__phpup_auto_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+  *) PROMPT_COMMAND="__phpup_auto_hook${{PROMPT_COMMAND:+;$PROMPT_COMMAND}}" ;;
 esac
 __phpup_auto_hook
-"#,
+"#
                 );
             }
-            if prompt {
+            if opts.prompt {
                 s.push_str(
                     r#"
 __phpup_prompt() {
@@ -288,19 +306,20 @@ phpup() {{
 }}
 "#
             );
-            if auto_hook {
-                s.push_str(
+            if opts.auto_hook {
+                let _ = write!(
+                    s,
                     r"
 autoload -U add-zsh-hook
-__phpup_auto_hook() {
-  phpup auto --quiet >/dev/null 2>&1 || true
-}
+__phpup_auto_hook() {{
+  {hook_cmd} || true
+}}
 add-zsh-hook chpwd __phpup_auto_hook
 __phpup_auto_hook
-",
+"
                 );
             }
-            if prompt {
+            if opts.prompt {
                 s.push_str(
                     r#"
 __phpup_prompt() {
@@ -344,18 +363,19 @@ function phpup --description 'phpup wrapper with shell PATH switching'
 end
 "#
             );
-            if auto_hook {
-                s.push_str(
+            if opts.auto_hook {
+                let _ = write!(
+                    s,
                     r"
 function __phpup_auto_hook --on-variable PWD --description 'Auto-switch PHP on directory change'
     status --is-command-substitution; and return
-    phpup auto --quiet >/dev/null 2>&1; or true
+    {hook_cmd}; or true
 end
 __phpup_auto_hook
-",
+"
                 );
             }
-            if prompt {
+            if opts.prompt {
                 s.push_str(
                     r#"
 function __phpup_prompt
@@ -407,23 +427,46 @@ mod tests {
     #[test]
     fn init_scripts_use_env_file_handoff() {
         let paths = PhpUpPaths::from_root("/home/u/.phpup");
+        let default_opts = InitOptions {
+            auto_hook: true,
+            prompt: true,
+            notify_switch: false,
+            notify_missing: false,
+        };
         for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
-            let script = render_init_script(&paths, shell, true, true);
+            let script = render_init_script(&paths, shell, default_opts);
             assert!(script.contains("PHPUP_ENV_FILE"));
             assert!(script.contains("upgrade"));
             assert!(script.contains("uninstall"));
             assert!(script.contains("__phpup_auto_hook"));
             assert!(script.contains("__phpup_prompt"));
             assert!(script.contains("/default"));
+            assert!(script.contains(">/dev/null 2>&1"));
         }
-        let bash = render_init_script(&paths, ShellKind::Bash, true, true);
+        let bash = render_init_script(&paths, ShellKind::Bash, default_opts);
         assert!(bash.contains("case \":${PATH:-}:\" in"));
-        let fish = render_init_script(&paths, ShellKind::Fish, true, true);
+        let fish = render_init_script(&paths, ShellKind::Fish, default_opts);
         assert!(fish.contains("set -l tmpdir /tmp"));
         assert!(fish.contains("fish_add_path --path --prepend"));
         assert!(fish.contains("; and test -s"));
         assert!(fish.contains("read ver < \"$PHPUP_ROOT/default\""));
         assert!(!fish.contains("read -l ver"));
+
+        let notify_opts = InitOptions {
+            auto_hook: true,
+            prompt: false,
+            notify_switch: true,
+            notify_missing: true,
+        };
+        for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
+            let script = render_init_script(&paths, shell, notify_opts);
+            assert!(
+                script.contains("phpup auto --quiet --notify-switch --notify-missing >/dev/null"),
+                "got: {script}"
+            );
+            assert!(!script
+                .contains("phpup auto --quiet --notify-switch --notify-missing >/dev/null 2>&1"));
+        }
     }
 
     #[test]

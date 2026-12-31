@@ -76,6 +76,8 @@ phpup init fish --auto --prompt | source
 ```
 
 - `--auto` switches PHP automatically when you `cd` into a project and reverts when you leave.
+- `--notify-switch` prints a short notice when the `--auto` hook switches or reverts PHP versions.
+- `--notify-missing` prints a notice when the `--auto` hook enters a project with no matching installed PHP.
 - `--prompt` adds a `__phpup_prompt` helper printing `[php:<version>]`.
 
 Tab completions:
