@@ -479,10 +479,15 @@ pub enum ProfileCommands {
     /// List available build profiles
     List,
     /// Show a profile's TOML definition
-    Show { name: String },
+    Show {
+        /// Profile name from ~/.phpup/config.toml
+        name: String,
+    },
     /// Save an installed version's configuration as a reusable profile
     Save {
+        /// Name for the saved profile
         name: String,
+        /// Installed PHP version to copy configuration from
         #[arg(long)]
         from: String,
     },
@@ -491,22 +496,31 @@ pub enum ProfileCommands {
 #[derive(Subcommand, Debug)]
 pub enum IniCommands {
     /// List loaded php.ini files
-    List { version: Option<String> },
+    List {
+        /// Version name (defaults to active version)
+        version: Option<String>,
+    },
     /// Print the path to the target ini file
     Path {
+        /// Target PHP version (defaults to active version)
         #[arg(long)]
         php: Option<String>,
+        /// Target SAPI (cli, fpm, or cgi)
         #[arg(long)]
         sapi: Option<String>,
+        /// Target the base php.ini instead of user overrides
         #[arg(long)]
         base: bool,
     },
     /// Edit user override ini (or base php.ini with --base) in $EDITOR
     Edit {
+        /// Target PHP version (defaults to active version)
         #[arg(long)]
         php: Option<String>,
+        /// Target SAPI (cli, fpm, or cgi)
         #[arg(long)]
         sapi: Option<String>,
+        /// Target the base php.ini instead of user overrides
         #[arg(long)]
         base: bool,
     },
@@ -517,19 +531,26 @@ pub enum IniCommands {
     /// stay unquoted. Note that PHP still expands `${VAR}` environment references
     /// inside quoted `php.ini` values.
     Set {
+        /// INI directive name (e.g. `memory_limit`)
         key: String,
+        /// Value to assign (negative values like -1 are accepted directly)
         #[arg(allow_hyphen_values = true)]
         value: String,
+        /// Target PHP version (defaults to active version)
         #[arg(long)]
         php: Option<String>,
+        /// Target SAPI (cli, fpm, or cgi)
         #[arg(long)]
         sapi: Option<String>,
     },
     /// Remove a directive from user overrides and manifest.toml
     Unset {
+        /// INI directive name to remove
         key: String,
+        /// Target PHP version (defaults to active version)
         #[arg(long)]
         php: Option<String>,
+        /// Target SAPI (cli, fpm, or cgi)
         #[arg(long)]
         sapi: Option<String>,
     },
