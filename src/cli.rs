@@ -694,8 +694,16 @@ pub fn run() -> Result<()> {
                     shell::set_default_version(&paths, "system")?;
                 }
                 if active_before.as_deref() == Some(resolved.as_str()) {
-                    let fallback = paths.default_version()?;
-                    let _ = shell::write_env_file_if_requested(&paths, fallback.as_deref());
+                    let target = if paths.default_version()?.is_some() {
+                        shell::ShellTarget::Default
+                    } else {
+                        shell::ShellTarget::System
+                    };
+                    let _ = shell::write_env_file_for_target(
+                        &paths,
+                        target,
+                        shell::AutoEnvState::default(),
+                    );
                 }
                 println!(
                     "Uninstalled PHP {resolved} (reclaimed {}).",
@@ -713,8 +721,16 @@ pub fn run() -> Result<()> {
                 let resolved = paths
                     .resolve_installed_name(&spec)?
                     .ok_or_else(|| not_installed_err(&paths, &spec))?;
-                let target = (resolved != "system").then_some(resolved.as_str());
-                let written = shell::write_env_file_if_requested(&paths, target)?;
+                let target = if resolved == "system" {
+                    shell::ShellTarget::System
+                } else {
+                    shell::ShellTarget::Version(&resolved)
+                };
+                let written = shell::write_env_file_for_target(
+                    &paths,
+                    target,
+                    shell::AutoEnvState::default(),
+                )?;
                 if written {
                     println!("Using PHP {resolved}");
                 } else {
@@ -736,16 +752,34 @@ pub fn run() -> Result<()> {
                     .resolve_installed_name(&spec)?
                     .ok_or_else(|| not_installed_err(&paths, &spec))?;
                 shell::set_default_version(&paths, &resolved)?;
-                let target = (resolved != "system").then_some(resolved.as_str());
-                let _ = shell::write_env_file_if_requested(&paths, target)?;
+                let target = if resolved == "system" {
+                    shell::ShellTarget::System
+                } else {
+                    shell::ShellTarget::Default
+                };
+                let _ = shell::write_env_file_for_target(
+                    &paths,
+                    target,
+                    shell::AutoEnvState::default(),
+                )?;
                 println!("Default PHP set to {resolved}");
             }
         },
 
         Commands::Off => {
-            let written = shell::write_env_file_if_requested(&paths, None)?;
+            let written = shell::write_env_file_for_target(
+                &paths,
+                shell::ShellTarget::System,
+                shell::AutoEnvState::default(),
+            )?;
             if written {
-                println!("Reverted shell to system PHP");
+                if shell::system_php_available(&paths) {
+                    println!("Reverted shell to system PHP");
+                } else {
+                    println!(
+                        "Reverted shell to system PHP (warning: no system 'php' binary found in PATH)"
+                    );
+                }
             } else {
                 eprintln!(
                     "Note: run `eval \"$(phpup init <bash|zsh|fish>)\"` in your shell profile so `phpup off` updates PATH."
@@ -1505,12 +1539,9 @@ fn run_with_version(
     cmd.args(args)
         .env("PATH", new_path)
         .env_remove("PHPUP_AUTO_ACTIVE")
+        .env_remove("PHPUP_AUTO_PREV")
         .env_remove("PHPUP_AUTO_MISSING_DIR");
-    if version_name == "system" {
-        cmd.env_remove("PHPUP_ACTIVE");
-    } else {
-        cmd.env("PHPUP_ACTIVE", version_name);
-    }
+    cmd.env("PHPUP_ACTIVE", version_name);
     let status = cmd
         .status()
         .with_context(|| format!("Failed to execute '{prog}'"))?;

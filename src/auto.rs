@@ -293,6 +293,55 @@ fn emit_revert_notice(prev: Option<&str>, fallback: Option<&str>) {
     }
 }
 
+fn revert_auto_switch(
+    paths: &PhpUpPaths,
+    opts: &AutoOptions,
+    missing_dir: Option<&str>,
+) -> Result<()> {
+    let prev_active = std::env::var("PHPUP_ACTIVE").ok().filter(|s| !s.is_empty());
+    let saved_prev = std::env::var("PHPUP_AUTO_PREV")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let state = shell::AutoEnvState {
+        auto_active: false,
+        prev: None,
+        missing_dir,
+    };
+
+    if let Some(saved) = saved_prev {
+        if saved == "system" {
+            shell::write_env_file_for_target(paths, shell::ShellTarget::System, state)?;
+            if opts.notify_switch && prev_active.as_deref() != Some("system") {
+                eprintln!("{} reverted to system PHP", style("phpup:").dim());
+            }
+        } else {
+            shell::write_env_file_for_target(paths, shell::ShellTarget::Version(&saved), state)?;
+            if opts.notify_switch && prev_active.as_deref() != Some(saved.as_str()) {
+                eprintln!(
+                    "{} reverted to PHP {}",
+                    style("phpup:").dim(),
+                    style(&saved).cyan()
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let fallback = paths.default_version()?;
+    if let Some(def) = fallback {
+        shell::write_env_file_for_target(paths, shell::ShellTarget::Default, state)?;
+        if opts.notify_switch {
+            emit_revert_notice(prev_active.as_deref(), Some(&def));
+        }
+    } else {
+        shell::write_env_file_for_target(paths, shell::ShellTarget::System, state)?;
+        if opts.notify_switch {
+            emit_revert_notice(prev_active.as_deref(), None);
+        }
+    }
+    Ok(())
+}
+
 pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
     let start = match opts.dir {
         Some(ref d) => d.clone(),
@@ -304,12 +353,7 @@ pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
         // When leaving a project directory via the shell `cd` hook, revert if phpup auto switched it.
         if opts.quiet {
             if std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1") {
-                let prev = std::env::var("PHPUP_ACTIVE").ok();
-                let fallback = paths.default_version()?;
-                shell::write_env_file_if_requested_with_mode(paths, fallback.as_deref(), false)?;
-                if opts.notify_switch {
-                    emit_revert_notice(prev.as_deref(), fallback.as_deref());
-                }
+                revert_auto_switch(paths, opts, None)?;
             } else if std::env::var("PHPUP_AUTO_MISSING_DIR").is_ok_and(|s| !s.is_empty()) {
                 shell::write_missing_dir_env_file(None)?;
             }
@@ -345,8 +389,24 @@ pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
             let already_active = active_env.as_deref() == Some(m.name.as_str())
                 && std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1");
             if !already_active {
+                let was_auto = std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1");
+                let prev_to_save = if was_auto {
+                    std::env::var("PHPUP_AUTO_PREV")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                } else {
+                    active_env.clone()
+                };
                 let effective_prev = active_env.or_else(|| paths.default_version().ok().flatten());
-                shell::write_env_file_if_requested_with_mode(paths, Some(&m.name), true)?;
+                shell::write_env_file_for_target(
+                    paths,
+                    shell::ShellTarget::Version(&m.name),
+                    shell::AutoEnvState {
+                        auto_active: true,
+                        prev: prev_to_save.as_deref(),
+                        missing_dir: None,
+                    },
+                )?;
                 if opts.notify_switch && effective_prev.as_deref() != Some(m.name.as_str()) {
                     eprintln!(
                         "{} switched to PHP {} ({})",
@@ -366,17 +426,7 @@ pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
             let same_missing_project = prev_missing.as_deref() == Some(project_dir.as_ref());
             let missing_to_record = opts.notify_missing.then_some(project_dir.as_ref());
             if std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1") {
-                let prev = std::env::var("PHPUP_ACTIVE").ok();
-                let fallback = paths.default_version()?;
-                shell::write_env_file_with_auto_state(
-                    paths,
-                    fallback.as_deref(),
-                    false,
-                    missing_to_record,
-                )?;
-                if opts.notify_switch {
-                    emit_revert_notice(prev.as_deref(), fallback.as_deref());
-                }
+                revert_auto_switch(paths, opts, missing_to_record)?;
             } else if opts.notify_missing && !same_missing_project {
                 shell::write_missing_dir_env_file(Some(project_dir.as_ref()))?;
             }
@@ -415,7 +465,11 @@ pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
         return Ok(());
     }
 
-    let env_written = shell::write_env_file_if_requested_with_mode(paths, Some(&name), false)?;
+    let env_written = shell::write_env_file_for_target(
+        paths,
+        shell::ShellTarget::Version(&name),
+        shell::AutoEnvState::default(),
+    )?;
     if !opts.quiet {
         println!(
             "{} Using PHP {} (from {})",

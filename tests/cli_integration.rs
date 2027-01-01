@@ -833,14 +833,156 @@ fn cli_auto_quiet_fish_handles_subdirs_and_unmatched_revert() {
         String::from_utf8_lossy(&out_unmatched.stderr)
     );
     let env_rev = fs::read_to_string(&env_file).unwrap();
-    assert!(env_rev.contains("versions/8.4.5/bin"), "got: {env_rev}");
-    assert!(
-        env_rev.contains("set -gx PHPUP_ACTIVE '8.4.5'"),
-        "got: {env_rev}"
-    );
+    assert!(env_rev.contains("current/bin"), "got: {env_rev}");
+    assert!(env_rev.contains("set -e PHPUP_ACTIVE"), "got: {env_rev}");
     assert!(
         env_rev.contains("set -e PHPUP_AUTO_ACTIVE"),
         "got: {env_rev}"
+    );
+}
+
+#[test]
+fn cli_nested_shell_phpup_off_and_manual_override_restore() {
+    let root = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core"]);
+    create_mock_php(root.path(), "8.2.37", "8.2.37", &["Core"]);
+    fs::write(root.path().join("default"), "8.4.5\n").unwrap();
+    let current = root.path().join("current");
+    std::os::unix::fs::symlink(root.path().join("versions/8.4.5"), &current).unwrap();
+
+    let proj_84 = TempDir::new().unwrap();
+    fs::write(
+        proj_84.path().join("composer.json"),
+        r#"{ "require": { "php": "8.4.*" } }"#,
+    )
+    .unwrap();
+    let non_proj = TempDir::new().unwrap();
+
+    let init_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["init", "bash", "--auto", "--prompt"])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+    let init_sh = root.path().join("init.sh");
+    fs::write(&init_sh, &init_out.stdout).unwrap();
+
+    let bin_dir = Path::new(phpup_bin()).parent().unwrap().display();
+    let nested_out = Command::new("bash")
+        .current_dir(proj_84.path())
+        .env("PHPUP_ROOT", root.path())
+        .env(
+            "PATH",
+            format!(
+                "{}/versions/8.2.37/bin:{bin_dir}:/usr/bin:/bin",
+                root.path().display()
+            ),
+        )
+        .env("PHPUP_ACTIVE", "8.2.37")
+        .env_remove("PHPUP_AUTO_ACTIVE")
+        .args([
+            "-c",
+            &format!(
+                "source '{}' && printf '%s|%s|%s' \"$PHPUP_ACTIVE\" \"$(__phpup_prompt)\" \"$PATH\"",
+                init_sh.display()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        nested_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&nested_out.stderr)
+    );
+    let nested_txt = String::from_utf8_lossy(&nested_out.stdout);
+    assert!(
+        nested_txt.starts_with("8.2.37|[php:8.2.37]|"),
+        "nested shell lost active version: {nested_txt}"
+    );
+    let nested_path = nested_txt.split('|').nth(2).unwrap();
+    assert!(
+        nested_path.starts_with(&format!("{}/versions/8.2.37/bin", root.path().display())),
+        "nested shell clobbered PATH: {nested_path}"
+    );
+
+    // phpup off writes PHPUP_ACTIVE='system', clears prompt, and warns when no system php exists.
+    let empty_bin = TempDir::new().unwrap();
+    let env_file = root.path().join("off.sh");
+    let off_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_SHELL", "bash")
+        .env("PHPUP_ENV_FILE", &env_file)
+        .env("PATH", empty_bin.path())
+        .args(["off"])
+        .output()
+        .unwrap();
+    assert!(off_out.status.success());
+    let off_stdout = String::from_utf8_lossy(&off_out.stdout);
+    assert!(
+        off_stdout.contains("no system 'php' binary found in PATH"),
+        "expected missing system php warning, got: {off_stdout}"
+    );
+    let off_env = fs::read_to_string(&env_file).unwrap();
+    assert!(
+        off_env.contains("export PHPUP_ACTIVE='system'"),
+        "got: {off_env}"
+    );
+
+    let prompt_off = Command::new("/bin/bash")
+        .env("PHPUP_ROOT", root.path())
+        .env("PATH", empty_bin.path())
+        .args([
+            "-c",
+            &format!(
+                "source '{}' && source '{}' && __phpup_prompt",
+                env_file.display(),
+                init_sh.display()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(prompt_off.status.success());
+    assert_eq!(prompt_off.stdout, b"");
+
+    // Manual phpup use 8.2.37 -> enter project 8.4 -> leave project restores 8.2.37 (not default).
+    let manual_env = root.path().join("manual.sh");
+    let enter_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_SHELL", "bash")
+        .env("PHPUP_ENV_FILE", &manual_env)
+        .env("PHPUP_ACTIVE", "8.2.37")
+        .env_remove("PHPUP_AUTO_ACTIVE")
+        .args(["auto", "--quiet", "--dir"])
+        .arg(proj_84.path())
+        .output()
+        .unwrap();
+    assert!(enter_out.status.success());
+    let enter_txt = fs::read_to_string(&manual_env).unwrap();
+    assert!(
+        enter_txt.contains("export PHPUP_AUTO_PREV='8.2.37'"),
+        "got: {enter_txt}"
+    );
+
+    let leave_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_SHELL", "bash")
+        .env("PHPUP_ENV_FILE", &manual_env)
+        .env("PHPUP_ACTIVE", "8.4.5")
+        .env("PHPUP_AUTO_ACTIVE", "1")
+        .env("PHPUP_AUTO_PREV", "8.2.37")
+        .args(["auto", "--quiet", "--dir"])
+        .arg(non_proj.path())
+        .output()
+        .unwrap();
+    assert!(leave_out.status.success());
+    let leave_txt = fs::read_to_string(&manual_env).unwrap();
+    assert!(
+        leave_txt.contains("export PHPUP_ACTIVE='8.2.37'"),
+        "got: {leave_txt}"
+    );
+    assert!(
+        leave_txt.contains("unset PHPUP_AUTO_PREV"),
+        "got: {leave_txt}"
     );
 }
 
