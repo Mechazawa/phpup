@@ -1739,4 +1739,17 @@ enabled = true
         multi_err.contains("Failed extensions:"),
         "expected summary, got: {multi_err}"
     );
+
+    // Disabling a compiled-in extension gives a clear message instead of "No ini file found".
+    let builtin_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["ext", "disable", "Core", "--php", "8.6.1"])
+        .output()
+        .unwrap();
+    assert!(!builtin_out.status.success());
+    let builtin_err = String::from_utf8_lossy(&builtin_out.stderr);
+    assert!(
+        builtin_err.contains("compiled into PHP") && builtin_err.contains("cannot be disabled"),
+        "got: {builtin_err}"
+    );
 }

@@ -601,6 +601,19 @@ pub fn set_extension_enabled(
     }
 
     if !toggled {
+        if let Ok(loaded) = list_loaded_modules(paths, version_name) {
+            if loaded.contains(&name.to_ascii_lowercase()) {
+                return if enable {
+                    Err(anyhow!(
+                        "Extension '{name}' is compiled into PHP {version_name} and is already enabled."
+                    ))
+                } else {
+                    Err(anyhow!(
+                        "Extension '{name}' is compiled into PHP {version_name} and cannot be disabled."
+                    ))
+                };
+            }
+        }
         return Err(anyhow!(
             "No ini file found for extension '{name}' in {}",
             conf_d.display()
