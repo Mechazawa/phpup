@@ -159,7 +159,7 @@ phpup ext disable xdebug
 phpup ext config xdebug                      # open extension ini in $EDITOR
 ```
 
-Custom directives inside extension `.ini` files are preserved when reinstalling.
+Custom directives inside extension `.ini` files are preserved when reinstalling. GitHub extensions are pinned to their resolved commit SHA in `manifest.toml` so `phpup upgrade` and `phpup rebuild` stay reproducible; re-run `phpup ext install github:<owner>/<repo>` to move to the newest commit.
 
 ## Profiles & `php.ini`
 
