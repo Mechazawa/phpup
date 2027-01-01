@@ -68,6 +68,30 @@ jobs:
           "$bin" --version
           "$bin" --help
 
+  shells:
+    name: Shell integration (bash, zsh, fish)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      PHPUP_REQUIRE_ALL_SHELLS: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install zsh and fish
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zsh fish
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run live shell wrapper and completion tests
+        run: |
+          cargo test --test cli_integration --locked cli_live_shell_wrappers_bash_zsh_and_fish cli_fish_completions_include_installed_versions
+
   security:
     name: Security audit (RustSec)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

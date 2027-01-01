@@ -1800,3 +1800,188 @@ fn cli_fish_completions_include_installed_versions() {
         "got:\n{txt}"
     );
 }
+
+#[test]
+fn cli_live_shell_wrappers_bash_zsh_and_fish() {
+    let require_all = std::env::var("PHPUP_REQUIRE_ALL_SHELLS").as_deref() == Ok("1");
+    let find_shell = |name: &str| -> Option<std::path::PathBuf> {
+        let out = Command::new("which").arg(name).output().ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            (!s.is_empty()).then(|| std::path::PathBuf::from(s))
+        } else {
+            None
+        }
+    };
+
+    let root = TempDir::new().unwrap();
+    let tmpdir = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.5.14", "8.5.14", &["Core"]);
+    create_mock_php(root.path(), "8.4.29", "8.4.29", &["Core"]);
+    create_mock_php(root.path(), "8.2.37", "8.2.37", &["Core"]);
+    fs::write(root.path().join("default"), "8.5.14\n").unwrap();
+    std::os::unix::fs::symlink(
+        root.path().join("versions/8.5.14"),
+        root.path().join("current"),
+    )
+    .unwrap();
+
+    let proj_84 = TempDir::new().unwrap();
+    fs::write(
+        proj_84.path().join("composer.json"),
+        r#"{ "require": { "php": "8.4.*" } }"#,
+    )
+    .unwrap();
+    let non_proj = TempDir::new().unwrap();
+    let bin_dir = Path::new(phpup_bin()).parent().unwrap().display();
+    let base_path = format!("{bin_dir}:/usr/bin:/bin");
+
+    let assert_no_temp_leaks = |shell_name: &str| {
+        let leaked: Vec<_> = fs::read_dir(tmpdir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("phpup-env."))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "{shell_name} leaked env temp files: {leaked:?}"
+        );
+    };
+
+    for (shell_name, script) in [
+        (
+            "bash",
+            format!(
+                r#"set -e
+"{phpup}" init bash --auto --prompt > "{init}"
+source "{init}"
+phpup use 8.2 >/dev/null
+v1=$(php -v | head -n1)
+a1="$PHPUP_ACTIVE"
+nested=$(bash -c 'cd "{proj84}" && source "{init}" && printf "%s|%s" "$(php -v | head -n1)" "$(__phpup_prompt)"')
+cd "{proj84}"
+__phpup_auto_hook
+v_proj=$(php -v | head -n1)
+cd "{non_proj}"
+__phpup_auto_hook
+v_back=$(php -v | head -n1)
+phpup off >/dev/null
+a_off="$PHPUP_ACTIVE"
+p_off="$(__phpup_prompt)"
+printf '%s|%s|%s|%s|%s|%s|%s\n' "$v1" "$a1" "$nested" "$v_proj" "$v_back" "$a_off" "$p_off"
+"#,
+                phpup = phpup_bin(),
+                init = root.path().join("init.bash").display(),
+                proj84 = proj_84.path().display(),
+                non_proj = non_proj.path().display(),
+            ),
+        ),
+        (
+            "zsh",
+            format!(
+                r#"set -e
+"{phpup}" init zsh --auto --prompt > "{init}"
+source "{init}"
+phpup use 8.2 >/dev/null
+v1=$(php -v | head -n1)
+a1="$PHPUP_ACTIVE"
+nested=$(zsh -c 'cd "{proj84}" && source "{init}" && printf "%s|%s" "$(php -v | head -n1)" "$(__phpup_prompt)"')
+cd "{proj84}"
+v_proj=$(php -v | head -n1)
+cd "{non_proj}"
+v_back=$(php -v | head -n1)
+phpup off >/dev/null
+a_off="$PHPUP_ACTIVE"
+p_off="$(__phpup_prompt)"
+printf '%s|%s|%s|%s|%s|%s|%s\n' "$v1" "$a1" "$nested" "$v_proj" "$v_back" "$a_off" "$p_off"
+"#,
+                phpup = phpup_bin(),
+                init = root.path().join("init.zsh").display(),
+                proj84 = proj_84.path().display(),
+                non_proj = non_proj.path().display(),
+            ),
+        ),
+        (
+            "fish",
+            format!(
+                r#"{phpup} init fish --auto --prompt > "{init}"
+or exit 1
+source "{init}"
+or exit 1
+phpup use 8.2 >/dev/null
+or exit 1
+set v1 (php -v | head -n1)
+set a1 "$PHPUP_ACTIVE"
+set nested (fish -c 'cd "{proj84}"; and source "{init}"; and printf "%s|%s" (php -v | head -n1) (__phpup_prompt)')
+cd "{proj84}"
+set v_proj (php -v | head -n1)
+cd "{non_proj}"
+set v_back (php -v | head -n1)
+phpup off >/dev/null
+or exit 1
+set a_off "$PHPUP_ACTIVE"
+set p_off (__phpup_prompt)
+printf '%s|%s|%s|%s|%s|%s|%s\n' "$v1" "$a1" "$nested" "$v_proj" "$v_back" "$a_off" "$p_off"
+"#,
+                phpup = phpup_bin(),
+                init = root.path().join("init.fish").display(),
+                proj84 = proj_84.path().display(),
+                non_proj = non_proj.path().display(),
+            ),
+        ),
+    ] {
+        let Some(shell_bin) = find_shell(shell_name) else {
+            assert!(
+                !require_all,
+                "required shell '{shell_name}' not found in PATH"
+            );
+            continue;
+        };
+        let out = Command::new(&shell_bin)
+            .current_dir(non_proj.path())
+            .env("PHPUP_ROOT", root.path())
+            .env("TMPDIR", tmpdir.path())
+            .env("PATH", &base_path)
+            .env_remove("PHPUP_ACTIVE")
+            .env_remove("PHPUP_AUTO_ACTIVE")
+            .env_remove("PHPUP_AUTO_PREV")
+            .env_remove("PHPUP_AUTO_MISSING_DIR")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{shell_name} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let line = stdout.trim();
+        let parts: Vec<&str> = line.split('|').collect();
+        assert_eq!(parts.len(), 8, "{shell_name} unexpected output: {line:?}");
+        assert!(
+            parts[0].contains("PHP 8.2.37"),
+            "{shell_name} use 8.2 php -v: {line}"
+        );
+        assert_eq!(parts[1], "8.2.37", "{shell_name} PHPUP_ACTIVE: {line}");
+        assert!(
+            parts[2].contains("PHP 8.2.37"),
+            "{shell_name} nested php -v: {line}"
+        );
+        assert_eq!(
+            parts[3], "[php:8.2.37]",
+            "{shell_name} nested prompt: {line}"
+        );
+        assert!(
+            parts[4].contains("PHP 8.4.29"),
+            "{shell_name} project php -v: {line}"
+        );
+        assert!(
+            parts[5].contains("PHP 8.2.37"),
+            "{shell_name} restored php -v: {line}"
+        );
+        assert_eq!(parts[6], "system", "{shell_name} off PHPUP_ACTIVE: {line}");
+        assert_eq!(parts[7], "", "{shell_name} off prompt: {line}");
+        assert_no_temp_leaks(shell_name);
+    }
+}

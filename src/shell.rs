@@ -385,13 +385,13 @@ phpup() {{
       local env_file
       env_file="$(mktemp "${{TMPDIR:-/tmp}}/phpup-env.XXXXXX")" || return 1
       PHPUP_ENV_FILE="$env_file" PHPUP_SHELL=bash command phpup "$@"
-      local status=$?
-      if [ "$status" -eq 0 ] && [ -s "$env_file" ]; then
+      local cmd_status=$?
+      if [ "$cmd_status" -eq 0 ] && [ -s "$env_file" ]; then
         # shellcheck disable=SC1090
         source "$env_file"
       fi
       rm -f "$env_file"
-      return "$status"
+      return "$cmd_status"
       ;;
     *)
       command phpup "$@"
@@ -481,12 +481,12 @@ phpup() {{
       local env_file
       env_file="$(mktemp "${{TMPDIR:-/tmp}}/phpup-env.XXXXXX")" || return 1
       PHPUP_ENV_FILE="$env_file" PHPUP_SHELL=zsh command phpup "$@"
-      local status=$?
-      if [ "$status" -eq 0 ] && [ -s "$env_file" ]; then
+      local cmd_status=$?
+      if [ "$cmd_status" -eq 0 ] && [ -s "$env_file" ]; then
         source "$env_file"
       fi
       rm -f "$env_file"
-      return "$status"
+      return "$cmd_status"
       ;;
     *)
       command phpup "$@"
@@ -679,11 +679,15 @@ mod tests {
         }
         let bash = render_init_script(&paths, ShellKind::Bash, default_opts);
         assert!(bash.contains("case \":${PATH:-}:\" in"));
+        assert!(bash.contains("local cmd_status=$?"));
+        assert!(!bash.contains("local status="));
         assert!(bash.contains("if [ -z \"${PHPUP_ACTIVE:-}\" ]; then"));
         assert!(bash.contains(
             "if [ -z \"${PHPUP_ACTIVE:-}\" ] || [ \"${PHPUP_AUTO_ACTIVE:-}\" = \"1\" ]; then"
         ));
         let zsh = render_init_script(&paths, ShellKind::Zsh, default_opts);
+        assert!(zsh.contains("local cmd_status=$?"));
+        assert!(!zsh.contains("local status="));
         assert!(zsh.contains("if [ -z \"${PHPUP_ACTIVE:-}\" ]; then"));
         assert!(zsh.contains(
             "if [ -z \"${PHPUP_ACTIVE:-}\" ] || [ \"${PHPUP_AUTO_ACTIVE:-}\" = \"1\" ]; then"
