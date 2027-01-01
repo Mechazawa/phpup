@@ -35,7 +35,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 gh attestation verify phpup-v1.3.0-<target>.tar.gz --repo Mechazawa/phpup
 ```
 
-From source:
+From source (Rust 1.89+):
 
 ```bash
 cargo build --release --locked
@@ -128,6 +128,12 @@ phpup use 8.4                  # switch current shell (or `system`)
 phpup default 8.4              # set global default (alias: switch)
 phpup off                      # revert shell to system PHP
 
+phpup list [--verbose|--json]  # list installed versions
+phpup list-remote [8.4]        # list available php.net releases
+phpup info [version]           # show paths, manifest, and status
+phpup path [bin|ini|ext|...]   # print phpup or active PHP paths
+phpup which [php|php-fpm|...]  # print path to an active binary
+
 phpup auto                     # activate newest compatible installed PHP
 phpup auto --check             # show detected files, constraints, and missing exts
 phpup auto --print             # print matching version name only
@@ -188,6 +194,7 @@ default_profile = "default"
 auto_clean = true
 keep_distfiles = false
 release_cache_ttl_hours = 24
+# jobs = 8
 # lib_paths = ["/opt/openssl-1.1"]
 
 [profiles.default]
@@ -237,7 +244,7 @@ Override the root directory anytime with `PHPUP_ROOT`.
 ├── versions/<minor>         # stable symlink to latest patch (e.g. 8.4 -> 8.4.29) for IDEs
 ├── versions/<name>/
 │   ├── manifest.toml        # saved build config, extensions, and user ini
-│   ├── bin/                 # php, phpize, php-config
+│   ├── bin/                 # php, phpize, php-config, php-cgi (optional)
 │   ├── sbin/                # php-fpm
 │   ├── etc/                 # php.ini, php-fpm.conf, conf.d/
 │   └── var/                 # run/ (pid, sock) and log/
