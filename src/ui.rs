@@ -319,33 +319,39 @@ fn run_command_inner(
         install_count: 0,
     });
 
+    let stderr_is_term = Term::stderr().is_term();
     let handle_line = |line: String| {
+        let clean = sanitize_subprocess_line(&line);
         if verbose {
-            eprintln!("{line}");
+            if stderr_is_term {
+                eprintln!("{line}");
+            } else {
+                eprintln!("{clean}");
+            }
         }
 
         let mut guard = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = writeln!(guard.log, "{line}");
+        let _ = writeln!(guard.log, "{clean}");
         if guard.tail.len() >= 40 {
             guard.tail.pop_front();
         }
-        guard.tail.push_back(line.clone());
+        guard.tail.push_back(clean.clone());
 
-        if is_error_line(&line) {
-            push_dedup_error(&mut guard.errors, &line, 15);
+        if is_error_line(&clean) {
+            push_dedup_error(&mut guard.errors, &clean, 15);
         }
 
         if is_tty {
             match mode {
                 ProgressMode::Configure => {
-                    if let Some(status) = extract_configure_status(&line) {
+                    if let Some(status) = extract_configure_status(&clean) {
                         pb.set_message(truncate_msg(&format!("{title}: {status}"), spinner_max));
                     }
                 }
                 ProgressMode::Make { total_targets } => {
-                    if let Some(unit) = extract_compile_unit(&line) {
+                    if let Some(unit) = extract_compile_unit(&clean) {
                         guard.compiled_count += 1;
                         let count = guard.compiled_count;
                         if total_targets.is_some() {
@@ -360,13 +366,13 @@ fn run_command_inner(
                     }
                 }
                 ProgressMode::MakeInstall => {
-                    if let Some(status) = extract_install_status(&line) {
+                    if let Some(status) = extract_install_status(&clean) {
                         guard.install_count += 1;
                         pb.set_message(truncate_msg(&format!("{title}: {status}"), spinner_max));
                     }
                 }
                 ProgressMode::Spinner => {
-                    let trimmed = line.trim();
+                    let trimmed = clean.trim();
                     if !trimmed.is_empty() {
                         pb.set_message(truncate_msg(&format!("{title}: {trimmed}"), spinner_max));
                     }
@@ -445,19 +451,25 @@ fn run_command_inner(
                     eprintln!("  {}", format_error_entry(err));
                 }
             }
-            if mode == ProgressMode::Configure
-                && guard.errors.iter().any(|e| {
-                    e.first_line
-                        .to_ascii_lowercase()
-                        .contains("configure: error:")
-                })
-            {
-                eprintln!(
-                    "{} run `phpup doctor` to check missing libraries and get an install command",
-                    style("hint:").yellow().bold()
-                );
+            if mode == ProgressMode::Configure {
+                let configure_errors: Vec<&str> = guard
+                    .errors
+                    .iter()
+                    .map(|e| e.first_line.as_str())
+                    .filter(|l| l.to_ascii_lowercase().contains("configure: error:"))
+                    .collect();
+                if !configure_errors.is_empty()
+                    && !configure_errors
+                        .iter()
+                        .all(|l| is_php_version_configure_error(l))
+                {
+                    eprintln!(
+                        "{} run `phpup doctor` to check missing libraries and get an install command",
+                        style("hint:").yellow().bold()
+                    );
+                }
             }
-            if !guard.tail.is_empty() {
+            if guard.errors.is_empty() && !guard.tail.is_empty() {
                 eprintln!("{}", style("--- last 30 lines ---").dim());
                 let skip = guard.tail.len().saturating_sub(30);
                 for line in guard.tail.iter().skip(skip) {
@@ -468,6 +480,20 @@ fn run_command_inner(
         }
         Err(anyhow!("{title} failed ({status})"))
     }
+}
+
+pub fn sanitize_subprocess_line(line: &str) -> String {
+    let stripped = console::strip_ansi_codes(line);
+    stripped.replace("\x1b(B", "").replace('\r', "")
+}
+
+fn is_php_version_configure_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("configure: error:")
+        && (lower.contains("php version")
+            || lower.contains("requires php")
+            || lower.contains("need php")
+            || lower.contains("unsupported php"))
 }
 
 fn is_error_line(line: &str) -> bool {
@@ -831,5 +857,21 @@ OTHER_VAR = ignore_me.lo
         .unwrap();
         let rec_log = fs::read_to_string(&recover_log).unwrap();
         assert!(rec_log.contains("recovered"), "got: {rec_log}");
+    }
+
+    #[test]
+    fn sanitizes_ansi_and_tput_sequences() {
+        assert_eq!(sanitize_subprocess_line("\x1b[1mbold\x1b[0m"), "bold");
+        assert_eq!(sanitize_subprocess_line("text\x1b(B\x1b[m\r"), "text");
+    }
+
+    #[test]
+    fn detects_php_version_configure_errors() {
+        assert!(is_php_version_configure_error(
+            "configure: error: not supported. Need a PHP version >= 8.0.0 and < 8.6.0 (found 8.6.1)"
+        ));
+        assert!(!is_php_version_configure_error(
+            "configure: error: Package requirements (libxml-2.0) were not met"
+        ));
     }
 }
