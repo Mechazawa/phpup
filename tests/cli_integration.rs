@@ -1961,12 +1961,32 @@ sapis = ["cli"]
         "cwd leaked in profile show: {prof_show}"
     );
 
+    let prof_save = run_complete("phpup profile save ");
+    for expected in ["default", "minimal", "web"] {
+        assert!(
+            prof_save
+                .lines()
+                .any(|l| l.split('\t').next() == Some(expected)),
+            "missing '{expected}' in profile save: {prof_save}"
+        );
+    }
+    assert!(
+        !prof_save.contains("random-cwd-file.txt"),
+        "cwd leaked in profile save: {prof_save}"
+    );
+
     let prof_save_from = run_complete("phpup profile save web --from ");
     assert!(
         prof_save_from
             .lines()
             .any(|l| l.split('\t').next() == Some("8.4.5")),
         "missing '8.4.5' in profile save --from: {prof_save_from}"
+    );
+    assert!(
+        !prof_save_from
+            .lines()
+            .any(|l| l.split('\t').next() == Some("default")),
+        "profile leaked into profile save --from: {prof_save_from}"
     );
     assert!(
         !prof_save_from.contains("random-cwd-file.txt"),

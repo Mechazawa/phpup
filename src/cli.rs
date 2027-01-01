@@ -1592,7 +1592,7 @@ complete -c phpup -n "__fish_phpup_using_subcommand install" -f -a '(__phpup_ins
 complete -c phpup -n "__fish_phpup_using_subcommand install" -l from -r -f -a '(__phpup_installed_versions)'
 complete -c phpup -n "__fish_phpup_using_subcommand install" -l sapi -r -f -a 'cli fpm cgi cli,fpm cli,fpm,cgi'
 complete -c phpup -n "__fish_phpup_using_subcommand install doctor" -l profile -r -f -a '(__phpup_profiles)'
-complete -c phpup -n "__fish_phpup_using_subcommand profile; and __fish_seen_subcommand_from show" -f -a '(__phpup_profiles)'
+complete -c phpup -n "__fish_phpup_using_subcommand profile; and __fish_seen_subcommand_from show save" -f -a '(__phpup_profiles)'
 complete -c phpup -n "__fish_phpup_using_subcommand profile; and __fish_seen_subcommand_from save" -l from -r -f -a '(__phpup_installed_versions)'
 complete -c phpup -n "__fish_phpup_using_subcommand ini; and __fish_seen_subcommand_from path edit set unset" -l sapi -r -f -a 'cli fpm cgi'
 complete -c phpup -n "__fish_phpup_using_subcommand use default switch" -f -a '(__phpup_installed_versions)'
