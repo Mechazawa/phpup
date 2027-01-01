@@ -90,7 +90,7 @@ jobs:
 
       - name: Run live shell wrapper and completion tests
         run: |
-          cargo test --test cli_integration --locked cli_live_shell_wrappers_bash_zsh_and_fish cli_fish_completions_include_installed_versions
+          cargo test --test cli_integration --locked -- cli_live_shell_wrappers_bash_zsh_and_fish cli_fish_completions_include_installed_versions
 
   security:
     name: Security audit (RustSec)
