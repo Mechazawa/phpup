@@ -111,10 +111,17 @@ impl ExtSpec {
 
 pub fn list_loaded_modules(paths: &PhpUpPaths, version_name: &str) -> Result<BTreeSet<String>> {
     let php_bin = paths.version_php_bin(version_name);
-    let out = Command::new(&php_bin)
-        .arg("-m")
-        .output()
-        .with_context(|| format!("Failed to run {} -m", php_bin.display()))?;
+    let mut attempt = 0;
+    let out = loop {
+        match Command::new(&php_bin).arg("-m").output() {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            res => break res,
+        }
+    }
+    .with_context(|| format!("Failed to run {} -m", php_bin.display()))?;
     if !out.status.success() {
         return Err(anyhow!(
             "{} -m failed: {}",

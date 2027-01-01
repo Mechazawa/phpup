@@ -1354,6 +1354,19 @@ fn is_library_load_error(line: &str) -> bool {
 
 /// Probe an installed PHP version's `cli` and `fpm` binaries for missing shared libraries
 /// or extension startup failures (common after `brew upgrade` or `pacman -Syu`).
+fn run_version_probe(bin: &Path) -> std::io::Result<std::process::Output> {
+    let mut attempt = 0;
+    loop {
+        match Command::new(bin).arg("-v").output() {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            res => return res,
+        }
+    }
+}
+
 pub fn check_install_health(paths: &PhpUpPaths, version_name: &str) -> InstallHealth {
     let bins = [
         ("php", paths.version_php_bin(version_name)),
@@ -1368,7 +1381,7 @@ pub fn check_install_health(paths: &PhpUpPaths, version_name: &str) -> InstallHe
             continue;
         }
         checked_any = true;
-        match Command::new(&bin).arg("-v").output() {
+        match run_version_probe(&bin) {
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1851,19 +1864,27 @@ mod tests {
             &paths.version_php_bin("bad-lib"),
             "#!/bin/sh\necho 'error while loading shared libraries: libicui18n.so.75: cannot open shared object file' >&2\nexit 127\n",
         );
-        assert!(matches!(
-            check_install_health(&paths, "bad-lib"),
-            InstallHealth::Broken { reasons } if reasons.iter().any(|r| r.contains("libicui18n.so.75"))
-        ));
+        let bad_lib = check_install_health(&paths, "bad-lib");
+        assert!(
+            matches!(
+                &bad_lib,
+                InstallHealth::Broken { reasons } if reasons.iter().any(|r| r.contains("libicui18n.so.75"))
+            ),
+            "expected missing lib reason, got: {bad_lib:?}"
+        );
 
         write_exec(
             &paths.version_php_bin("bad-ext"),
             "#!/bin/sh\necho \"PHP Warning: PHP Startup: Unable to load dynamic library 'imagick.so'\" >&2\necho 'PHP 8.4.5 (cli)'\n",
         );
-        assert!(matches!(
-            check_install_health(&paths, "bad-ext"),
-            InstallHealth::Broken { reasons } if reasons.iter().any(|r| r.contains("imagick.so"))
-        ));
+        let bad_ext = check_install_health(&paths, "bad-ext");
+        assert!(
+            matches!(
+                &bad_ext,
+                InstallHealth::Broken { reasons } if reasons.iter().any(|r| r.contains("imagick.so"))
+            ),
+            "expected missing ext reason, got: {bad_ext:?}"
+        );
 
         write_exec(
             &paths.version_php_bin("bad-fpm"),
@@ -1873,9 +1894,13 @@ mod tests {
             &paths.version_fpm_bin("bad-fpm"),
             "#!/bin/sh\necho 'dyld: Library not loaded: /opt/homebrew/opt/icu4c/lib/libicui18n.75.dylib' >&2\nexit 134\n",
         );
-        assert!(matches!(
-            check_install_health(&paths, "bad-fpm"),
-            InstallHealth::Broken { reasons } if reasons.iter().any(|r| r.contains("php-fpm"))
-        ));
+        let bad_fpm = check_install_health(&paths, "bad-fpm");
+        assert!(
+            matches!(
+                &bad_fpm,
+                InstallHealth::Broken { reasons } if reasons.iter().any(|r| r.contains("php-fpm"))
+            ),
+            "expected php-fpm failure reason, got: {bad_fpm:?}"
+        );
     }
 }
