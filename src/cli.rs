@@ -520,6 +520,14 @@ pub enum IniCommands {
         #[arg(long)]
         sapi: Option<String>,
     },
+    /// Remove a directive from user overrides and manifest.toml
+    Unset {
+        key: String,
+        #[arg(long)]
+        php: Option<String>,
+        #[arg(long)]
+        sapi: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1421,7 +1429,17 @@ pub fn run() -> Result<()> {
             } => {
                 let name = paths.require_active_or_selected(php.as_deref())?;
                 let path = ini::set_ini_value(&paths, &name, &key, &value, sapi.as_deref())?;
-                println!("Set {key} = {value} in {}", path.display());
+                let formatted = ini::format_ini_value(&value);
+                println!("Set {key} = {formatted} in {}", path.display());
+            }
+            IniCommands::Unset { key, php, sapi } => {
+                let name = paths.require_active_or_selected(php.as_deref())?;
+                let (path, removed) = ini::unset_ini_value(&paths, &name, &key, sapi.as_deref())?;
+                if removed {
+                    println!("Unset {key} in {}", path.display());
+                } else {
+                    println!("{key} was not set in {}", path.display());
+                }
             }
         },
 

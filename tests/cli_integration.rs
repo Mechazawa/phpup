@@ -1282,6 +1282,78 @@ fn cli_ini_set_accepts_negative_values_without_double_dash() {
         .join("versions/8.4.5/etc/conf.d/99-phpup-user.ini");
     let body = fs::read_to_string(&ini_path).unwrap();
     assert!(body.contains("memory_limit = -1"), "got: {body}");
+
+    // Semicolon values are quoted; bitwise expressions stay unquoted.
+    let manifest_path = root.path().join("versions/8.4.5/manifest.toml");
+    fs::write(
+        &manifest_path,
+        r#"name = "8.4.5"
+version = "8.4.5"
+installed_at = "2027-01-01T00:00:00Z"
+sapis = ["cli"]
+variants = []
+disabled_variants = []
+configure_args = []
+extensions = []
+production_ini = false
+static_build = false
+
+[source]
+type = "release"
+version = "8.4.5"
+url = "https://www.php.net/distributions/php-8.4.5.tar.xz"
+"#,
+    )
+    .unwrap();
+    let log_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args([
+            "ini",
+            "set",
+            "error_log",
+            "/tmp/a b;c.log",
+            "--php",
+            "8.4.5",
+        ])
+        .output()
+        .unwrap();
+    assert!(log_out.status.success());
+    let expr_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args([
+            "ini",
+            "set",
+            "error_reporting",
+            "E_ALL & ~E_DEPRECATED",
+            "--php",
+            "8.4.5",
+        ])
+        .output()
+        .unwrap();
+    assert!(expr_out.status.success());
+    let body2 = fs::read_to_string(&ini_path).unwrap();
+    assert!(
+        body2.contains("error_log = \"/tmp/a b;c.log\""),
+        "got: {body2}"
+    );
+    assert!(
+        body2.contains("error_reporting = E_ALL & ~E_DEPRECATED"),
+        "got: {body2}"
+    );
+
+    let unset_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["ini", "unset", "error_log", "--php", "8.4.5"])
+        .output()
+        .unwrap();
+    assert!(unset_out.status.success());
+    let body3 = fs::read_to_string(&ini_path).unwrap();
+    assert!(!body3.contains("error_log"), "got: {body3}");
+    let manifest_after = fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        !manifest_after.contains("error_log"),
+        "got: {manifest_after}"
+    );
 }
 
 #[test]
