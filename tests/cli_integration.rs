@@ -1331,6 +1331,12 @@ url = "https://www.php.net/distributions/php-8.4.5.tar.xz"
         .output()
         .unwrap();
     assert!(expr_out.status.success());
+    let ua_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["ini", "set", "user_agent", "(a) !b", "--php", "8.4.5"])
+        .output()
+        .unwrap();
+    assert!(ua_out.status.success());
     let body2 = fs::read_to_string(&ini_path).unwrap();
     assert!(
         body2.contains("error_log = \"/tmp/a b;c.log\""),
@@ -1340,6 +1346,7 @@ url = "https://www.php.net/distributions/php-8.4.5.tar.xz"
         body2.contains("error_reporting = E_ALL & ~E_DEPRECATED"),
         "got: {body2}"
     );
+    assert!(body2.contains("user_agent = \"(a) !b\""), "got: {body2}");
 
     let unset_out = Command::new(phpup_bin())
         .env("PHPUP_ROOT", root.path())

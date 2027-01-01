@@ -101,24 +101,65 @@ pub fn unset_ini_value(
     Ok((ini_path, removed_from_ini || removed_from_manifest))
 }
 
-/// Format an INI directive value so characters like `;` and `#` are preserved literally while
-/// expressions like `E_ALL & ~E_DEPRECATED` stay unquoted.
+fn is_safe_unquoted_ini_literal(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '@' | '+' | '-')
+        })
+}
+
+fn is_php_ini_constant_expr(value: &str) -> bool {
+    let mut depth = 0i32;
+    let mut saw_operator = false;
+    for ch in value.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            '&' | '|' | '^' | '~' => saw_operator = true,
+            c if c.is_ascii_whitespace() || c.is_ascii_alphanumeric() || c == '_' => {}
+            _ => return false,
+        }
+    }
+    if depth != 0 || !saw_operator {
+        return false;
+    }
+
+    let mut saw_operand = false;
+    for token in value
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '&' | '|' | '^' | '~' | '(' | ')'))
+    {
+        if token.is_empty() {
+            continue;
+        }
+        saw_operand = true;
+        let is_digits = token.chars().all(|c| c.is_ascii_digit());
+        let is_const = token.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && token
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !is_digits && !is_const {
+            return false;
+        }
+    }
+    saw_operand
+}
+
+/// Format an INI directive value so only simple literals and PHP bitwise constant expressions
+/// (like `E_ALL & ~E_DEPRECATED`) stay unquoted, preventing PHP INI parser errors.
 pub fn format_ini_value(value: &str) -> String {
     if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
         return value.to_owned();
     }
-    if value.is_empty() {
-        return "\"\"".to_owned();
+    if is_safe_unquoted_ini_literal(value) || is_php_ini_constant_expr(value) {
+        return value.to_owned();
     }
-    let needs_quoting = value.contains([';', '#', '"', '\n', '\r'])
-        || value.starts_with(char::is_whitespace)
-        || value.ends_with(char::is_whitespace);
-    if needs_quoting {
-        let escaped = value.replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    } else {
-        value.to_owned()
-    }
+    let escaped = value.replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 pub fn upsert_ini_key(path: &Path, key: &str, value: &str) -> Result<()> {
@@ -236,11 +277,27 @@ mod tests {
     #[test]
     fn quotes_special_values_and_removes_keys() {
         assert_eq!(format_ini_value("/tmp/a b;c.log"), "\"/tmp/a b;c.log\"");
+        assert_eq!(format_ini_value("(a) !b"), "\"(a) !b\"");
+        assert_eq!(format_ini_value("foo bar"), "\"foo bar\"");
+        assert_eq!(format_ini_value("a=b"), "\"a=b\"");
+        assert_eq!(format_ini_value("$var"), "\"$var\"");
         assert_eq!(
             format_ini_value("E_ALL & ~E_DEPRECATED"),
             "E_ALL & ~E_DEPRECATED"
         );
+        assert_eq!(
+            format_ini_value("E_ALL & ~(E_DEPRECATED | E_USER_DEPRECATED)"),
+            "E_ALL & ~(E_DEPRECATED | E_USER_DEPRECATED)"
+        );
+        assert_eq!(format_ini_value("E_ALL & ("), "\"E_ALL & (\"");
+        assert_eq!(format_ini_value("(a) & b"), "\"(a) & b\"");
         assert_eq!(format_ini_value("-1"), "-1");
+        assert_eq!(format_ini_value("512M"), "512M");
+        assert_eq!(format_ini_value("Europe/Amsterdam"), "Europe/Amsterdam");
+        assert_eq!(
+            format_ini_value("tcp://127.0.0.1:6379"),
+            "tcp://127.0.0.1:6379"
+        );
         assert_eq!(format_ini_value(""), "\"\"");
         assert_eq!(format_ini_value("\"already\""), "\"already\"");
         assert_eq!(format_ini_value("a\"b;c"), "\"a\\\"b;c\"");
