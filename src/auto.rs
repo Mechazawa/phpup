@@ -302,12 +302,16 @@ pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
     let detection = detect_project(&start, !opts.no_dev)?;
     let Some(det) = detection else {
         // When leaving a project directory via the shell `cd` hook, revert if phpup auto switched it.
-        if opts.quiet && std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1") {
-            let prev = std::env::var("PHPUP_ACTIVE").ok();
-            let fallback = paths.default_version()?;
-            shell::write_env_file_if_requested_with_mode(paths, fallback.as_deref(), false)?;
-            if opts.notify_switch {
-                emit_revert_notice(prev.as_deref(), fallback.as_deref());
+        if opts.quiet {
+            if std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1") {
+                let prev = std::env::var("PHPUP_ACTIVE").ok();
+                let fallback = paths.default_version()?;
+                shell::write_env_file_if_requested_with_mode(paths, fallback.as_deref(), false)?;
+                if opts.notify_switch {
+                    emit_revert_notice(prev.as_deref(), fallback.as_deref());
+                }
+            } else if std::env::var("PHPUP_AUTO_MISSING_DIR").is_ok_and(|s| !s.is_empty()) {
+                shell::write_missing_dir_env_file(None)?;
             }
             return Ok(());
         }
@@ -351,17 +355,32 @@ pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
                         det.detected_files.join(", ")
                     );
                 }
+            } else if std::env::var("PHPUP_AUTO_MISSING_DIR").is_ok_and(|s| !s.is_empty()) {
+                shell::write_missing_dir_env_file(None)?;
             }
         } else {
+            let project_dir = det.project_dir.to_string_lossy();
+            let prev_missing = std::env::var("PHPUP_AUTO_MISSING_DIR")
+                .ok()
+                .filter(|s| !s.is_empty());
+            let same_missing_project = prev_missing.as_deref() == Some(project_dir.as_ref());
+            let missing_to_record = opts.notify_missing.then_some(project_dir.as_ref());
             if std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1") {
                 let prev = std::env::var("PHPUP_ACTIVE").ok();
                 let fallback = paths.default_version()?;
-                shell::write_env_file_if_requested_with_mode(paths, fallback.as_deref(), false)?;
+                shell::write_env_file_with_auto_state(
+                    paths,
+                    fallback.as_deref(),
+                    false,
+                    missing_to_record,
+                )?;
                 if opts.notify_switch {
                     emit_revert_notice(prev.as_deref(), fallback.as_deref());
                 }
+            } else if opts.notify_missing && !same_missing_project {
+                shell::write_missing_dir_env_file(Some(project_dir.as_ref()))?;
             }
-            if opts.notify_missing {
+            if opts.notify_missing && !same_missing_project {
                 let req = if det.constraints.is_empty() {
                     "project constraints".to_owned()
                 } else {
@@ -441,11 +460,11 @@ pub fn format_grouped_constraints(constraints: &ConstraintSet) -> Vec<String> {
     for key in order {
         let sources = &groups[&key];
         if sources.len() <= 2 {
-            lines.push(format!("{key}  ({})", sources.join(", ")));
+            lines.push(format!("{key} ({})", sources.join(", ")));
         } else {
             let preview = sources[..2].join(", ");
             lines.push(format!(
-                "{key}  ({} sources, e.g. {preview}, ...)",
+                "{key} ({} sources, e.g. {preview}, ...)",
                 sources.len()
             ));
         }
@@ -644,7 +663,7 @@ mod tests {
 
         let lines = format_grouped_constraints(&set);
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], "^8.2  (composer.json)");
-        assert_eq!(lines[1], ">=8.1  (3 sources, e.g. pkg/a, pkg/b, ...)");
+        assert_eq!(lines[0], "^8.2 (composer.json)");
+        assert_eq!(lines[1], ">=8.1 (3 sources, e.g. pkg/a, pkg/b, ...)");
     }
 }

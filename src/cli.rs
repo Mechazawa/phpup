@@ -1430,7 +1430,8 @@ fn run_with_version(
     let mut cmd = ProcCommand::new(prog);
     cmd.args(args)
         .env("PATH", new_path)
-        .env_remove("PHPUP_AUTO_ACTIVE");
+        .env_remove("PHPUP_AUTO_ACTIVE")
+        .env_remove("PHPUP_AUTO_MISSING_DIR");
     if version_name == "system" {
         cmd.env_remove("PHPUP_ACTIVE");
     } else {

@@ -1137,7 +1137,65 @@ fn cli_auto_hook_notifications_switch_revert_and_missing() {
         miss_err.contains("no installed PHP matches"),
         "got: {miss_err}"
     );
-    assert!(miss_err.contains("7.4.*"), "got: {miss_err}");
+    assert!(
+        miss_err.contains("7.4.* (composer.json)"),
+        "got: {miss_err}"
+    );
+    assert!(!miss_err.contains("7.4.*  ("), "got: {miss_err}");
+    let miss_env = fs::read_to_string(&env_file).unwrap();
+    let expected_missing = format!(
+        "set -gx PHPUP_AUTO_MISSING_DIR '{}'",
+        proj_missing.path().display()
+    );
+    assert!(
+        miss_env.contains(&expected_missing),
+        "expected {expected_missing} in: {miss_env}"
+    );
+
+    // Moving to a subdirectory of the same unmatched project does not repeat the notice.
+    let miss_sub = proj_missing.path().join("src");
+    fs::create_dir_all(&miss_sub).unwrap();
+    let miss_sub_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_SHELL", "fish")
+        .env("PHPUP_ENV_FILE", &env_file)
+        .env("PHPUP_AUTO_MISSING_DIR", proj_missing.path())
+        .args([
+            "auto",
+            "--quiet",
+            "--notify-switch",
+            "--notify-missing",
+            "--dir",
+        ])
+        .arg(&miss_sub)
+        .output()
+        .unwrap();
+    assert!(miss_sub_out.status.success());
+    assert_eq!(miss_sub_out.stderr, b"");
+
+    // Leaving the unmatched project clears PHPUP_AUTO_MISSING_DIR.
+    let non_proj = TempDir::new().unwrap();
+    let leave_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_SHELL", "fish")
+        .env("PHPUP_ENV_FILE", &env_file)
+        .env("PHPUP_AUTO_MISSING_DIR", proj_missing.path())
+        .args([
+            "auto",
+            "--quiet",
+            "--notify-switch",
+            "--notify-missing",
+            "--dir",
+        ])
+        .arg(non_proj.path())
+        .output()
+        .unwrap();
+    assert!(leave_out.status.success());
+    let leave_env = fs::read_to_string(&env_file).unwrap();
+    assert!(
+        leave_env.contains("set -e PHPUP_AUTO_MISSING_DIR"),
+        "got: {leave_env}"
+    );
 }
 
 #[test]

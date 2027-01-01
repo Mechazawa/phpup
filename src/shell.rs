@@ -65,8 +65,23 @@ pub fn set_default_version(paths: &PhpUpPaths, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn requested_env_file_and_shell() -> Option<(String, ShellKind)> {
+    let env_file = env::var("PHPUP_ENV_FILE").ok()?;
+    if env_file.trim().is_empty() {
+        return None;
+    }
+    let shell = match env::var("PHPUP_SHELL").ok().as_deref() {
+        Some("fish") => ShellKind::Fish,
+        Some("zsh") => ShellKind::Zsh,
+        Some("bash") => ShellKind::Bash,
+        _ => ShellKind::from_env(),
+    };
+    Some((env_file, shell))
+}
+
 /// If invoked through the `phpup` shell wrapper (`PHPUP_ENV_FILE` is set), writes clean shell
-/// statements to update `PATH`, `PHPUP_ACTIVE`, and `PHPUP_AUTO_ACTIVE` without polluting stdout.
+/// statements to update `PATH`, `PHPUP_ACTIVE`, `PHPUP_AUTO_ACTIVE`, and `PHPUP_AUTO_MISSING_DIR`
+/// without polluting stdout.
 pub fn write_env_file_if_requested(paths: &PhpUpPaths, version_name: Option<&str>) -> Result<bool> {
     write_env_file_if_requested_with_mode(paths, version_name, false)
 }
@@ -76,24 +91,51 @@ pub fn write_env_file_if_requested_with_mode(
     version_name: Option<&str>,
     auto_active: bool,
 ) -> Result<bool> {
-    let Ok(env_file) = env::var("PHPUP_ENV_FILE") else {
+    write_env_file_with_auto_state(paths, version_name, auto_active, None)
+}
+
+pub fn write_env_file_with_auto_state(
+    paths: &PhpUpPaths,
+    version_name: Option<&str>,
+    auto_active: bool,
+    missing_dir: Option<&str>,
+) -> Result<bool> {
+    let Some((env_file, shell)) = requested_env_file_and_shell() else {
         return Ok(false);
     };
-    if env_file.trim().is_empty() {
-        return Ok(false);
-    }
-
-    let shell = match env::var("PHPUP_SHELL").ok().as_deref() {
-        Some("fish") => ShellKind::Fish,
-        Some("zsh") => ShellKind::Zsh,
-        Some("bash") => ShellKind::Bash,
-        _ => ShellKind::from_env(),
-    };
-
-    let script = render_env_update_with_mode(paths, shell, version_name, auto_active);
+    let script = render_env_update_with_state(paths, shell, version_name, auto_active, missing_dir);
     fs::write(&env_file, script)
         .with_context(|| format!("Failed to write shell env file {env_file}"))?;
     Ok(true)
+}
+
+pub fn write_missing_dir_env_file(missing_dir: Option<&str>) -> Result<bool> {
+    let Some((env_file, shell)) = requested_env_file_and_shell() else {
+        return Ok(false);
+    };
+    let script = render_missing_dir_update(shell, missing_dir);
+    fs::write(&env_file, script)
+        .with_context(|| format!("Failed to write shell env file {env_file}"))?;
+    Ok(true)
+}
+
+pub fn render_missing_dir_update(shell: ShellKind, missing_dir: Option<&str>) -> String {
+    match (shell, missing_dir) {
+        (ShellKind::Bash | ShellKind::Zsh, Some(dir)) => {
+            format!(
+                "export PHPUP_AUTO_MISSING_DIR='{}'\n",
+                shell_escape_single(dir)
+            )
+        }
+        (ShellKind::Bash | ShellKind::Zsh, None) => "unset PHPUP_AUTO_MISSING_DIR\n".to_owned(),
+        (ShellKind::Fish, Some(dir)) => {
+            format!(
+                "set -gx PHPUP_AUTO_MISSING_DIR '{}'\n",
+                shell_escape_single(dir)
+            )
+        }
+        (ShellKind::Fish, None) => "set -e PHPUP_AUTO_MISSING_DIR\n".to_owned(),
+    }
 }
 
 pub fn render_env_update(
@@ -110,9 +152,20 @@ pub fn render_env_update_with_mode(
     version_name: Option<&str>,
     auto_active: bool,
 ) -> String {
+    render_env_update_with_state(paths, shell, version_name, auto_active, None)
+}
+
+pub fn render_env_update_with_state(
+    paths: &PhpUpPaths,
+    shell: ShellKind,
+    version_name: Option<&str>,
+    auto_active: bool,
+    missing_dir: Option<&str>,
+) -> String {
     let existing = env::var_os("PATH").unwrap_or_default();
     let new_path = rewrite_path(paths.root(), &existing, version_name);
     let path_str = new_path.to_string_lossy();
+    let missing_line = render_missing_dir_update(shell, missing_dir);
 
     match shell {
         ShellKind::Bash | ShellKind::Zsh => {
@@ -126,11 +179,11 @@ pub fn render_env_update_with_mode(
                 Some(name) if name != "system" => {
                     let escaped_name = shell_escape_single(name);
                     format!(
-                        "export PATH='{escaped_path}'\nexport PHPUP_ACTIVE='{escaped_name}'\n{auto_line}hash -r 2>/dev/null || true\n"
+                        "export PATH='{escaped_path}'\nexport PHPUP_ACTIVE='{escaped_name}'\n{auto_line}{missing_line}hash -r 2>/dev/null || true\n"
                     )
                 }
                 _ => format!(
-                    "export PATH='{escaped_path}'\nunset PHPUP_ACTIVE\n{auto_line}hash -r 2>/dev/null || true\n"
+                    "export PATH='{escaped_path}'\nunset PHPUP_ACTIVE\n{auto_line}{missing_line}hash -r 2>/dev/null || true\n"
                 ),
             }
         }
@@ -148,10 +201,12 @@ pub fn render_env_update_with_mode(
                 Some(name) if name != "system" => {
                     let escaped_name = shell_escape_single(name);
                     format!(
-                        "set -gx PATH {joined}\nset -gx PHPUP_ACTIVE '{escaped_name}'\n{auto_line}"
+                        "set -gx PATH {joined}\nset -gx PHPUP_ACTIVE '{escaped_name}'\n{auto_line}{missing_line}"
                     )
                 }
-                _ => format!("set -gx PATH {joined}\nset -e PHPUP_ACTIVE\n{auto_line}"),
+                _ => {
+                    format!("set -gx PATH {joined}\nset -e PHPUP_ACTIVE\n{auto_line}{missing_line}")
+                }
             }
         }
     }
@@ -483,5 +538,36 @@ mod tests {
 
         let manual_fish = render_env_update_with_mode(&paths, ShellKind::Fish, None, false);
         assert!(manual_fish.contains("set -e PHPUP_AUTO_ACTIVE"));
+        assert!(manual_fish.contains("set -e PHPUP_AUTO_MISSING_DIR"));
+
+        let missing_sh =
+            render_env_update_with_state(&paths, ShellKind::Bash, None, false, Some("/tmp/proj"));
+        assert!(missing_sh.contains("export PHPUP_AUTO_MISSING_DIR='/tmp/proj'"));
+
+        let missing_fish = render_env_update_with_state(
+            &paths,
+            ShellKind::Fish,
+            Some("8.4.5"),
+            false,
+            Some("/tmp/it's"),
+        );
+        assert!(missing_fish.contains("set -gx PHPUP_AUTO_MISSING_DIR '/tmp/it'\\''s'"));
+
+        assert_eq!(
+            render_missing_dir_update(ShellKind::Zsh, Some("/p")),
+            "export PHPUP_AUTO_MISSING_DIR='/p'\n"
+        );
+        assert_eq!(
+            render_missing_dir_update(ShellKind::Zsh, None),
+            "unset PHPUP_AUTO_MISSING_DIR\n"
+        );
+        assert_eq!(
+            render_missing_dir_update(ShellKind::Fish, Some("/p")),
+            "set -gx PHPUP_AUTO_MISSING_DIR '/p'\n"
+        );
+        assert_eq!(
+            render_missing_dir_update(ShellKind::Fish, None),
+            "set -e PHPUP_AUTO_MISSING_DIR\n"
+        );
     }
 }
