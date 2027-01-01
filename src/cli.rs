@@ -1552,6 +1552,26 @@ function __phpup_installed_versions
     end
 end
 
+function __phpup_install_specs
+    set -l root "$HOME/.phpup"
+    if set -q PHPUP_ROOT; and test -n "$PHPUP_ROOT"
+        set root "$PHPUP_ROOT"
+    end
+    echo latest
+    set -l cached
+    if test -r "$root/cache/releases.json"
+        set cached (string match -ra -- '"php-([0-9]+\.[0-9]+)\.[0-9]+\.tar' < "$root/cache/releases.json" | string match -rv -- '^"' | sort -u -t. -k1,1nr -k2,2nr)
+    end
+    if test (count $cached) -gt 0
+        printf '%s\n' $cached
+    else
+        printf '%s\n' 8.6 8.5 8.4 8.3 8.2 8.1 8.0 7.4
+    end
+end
+
+complete -c phpup -n "__fish_phpup_using_subcommand install" -f -a '(__phpup_install_specs)'
+complete -c phpup -n "__fish_phpup_using_subcommand install" -l from -r -f -a '(__phpup_installed_versions)'
+complete -c phpup -n "__fish_phpup_using_subcommand install" -l sapi -r -f -a 'cli fpm cgi cli,fpm cli,fpm,cgi'
 complete -c phpup -n "__fish_phpup_using_subcommand use default switch" -f -a '(__phpup_installed_versions)'
 complete -c phpup -n "__fish_phpup_using_subcommand use default switch" -f -a 'system'
 complete -c phpup -n "__fish_phpup_using_subcommand info uninstall rm remove upgrade up rebuild doctor" -f -a '(__phpup_installed_versions)'

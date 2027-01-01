@@ -1800,11 +1800,108 @@ fn cli_fish_completions_include_installed_versions() {
     assert!(out.status.success());
     let txt = String::from_utf8_lossy(&out.stdout);
     assert!(txt.contains("function __phpup_installed_versions"));
+    assert!(txt.contains("function __phpup_install_specs"));
     assert!(
         txt.contains(
             "complete -c phpup -n \"__fish_phpup_using_subcommand use default switch\" -f -a '(__phpup_installed_versions)'"
         ),
         "got:\n{txt}"
+    );
+
+    let require_all = std::env::var("PHPUP_REQUIRE_ALL_SHELLS").as_deref() == Ok("1");
+    let fish_check = Command::new("which").arg("fish").output().ok();
+    let fish_bin = fish_check
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let Some(fish_bin) = fish_bin else {
+        assert!(!require_all, "required shell 'fish' not found in PATH");
+        return;
+    };
+
+    let root = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    fs::write(cwd.path().join("random-cwd-file.txt"), "x").unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core"]);
+    std::os::unix::fs::symlink(
+        root.path().join("versions/8.4.5"),
+        root.path().join("versions/8.4"),
+    )
+    .unwrap();
+    let comp_file = root.path().join("phpup.fish");
+    fs::write(&comp_file, txt.as_bytes()).unwrap();
+
+    let run_complete = |cmd: &str| {
+        let out = Command::new(&fish_bin)
+            .current_dir(cwd.path())
+            .env("PHPUP_ROOT", root.path())
+            .args([
+                "-c",
+                &format!("source '{}'; complete -C '{cmd}'", comp_file.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "fish complete failed for {cmd}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let use_comp = run_complete("phpup use ");
+    assert!(
+        use_comp.lines().any(|l| l.starts_with("8.4.5")),
+        "got: {use_comp}"
+    );
+    assert!(
+        use_comp.lines().any(|l| l.starts_with("system")),
+        "got: {use_comp}"
+    );
+    assert!(
+        !use_comp
+            .lines()
+            .any(|l| l.split('\t').next() == Some("8.4")),
+        "symlink leaked: {use_comp}"
+    );
+    assert!(
+        !use_comp.contains("random-cwd-file.txt"),
+        "cwd leaked: {use_comp}"
+    );
+
+    let inst_fallback = run_complete("phpup install ");
+    assert!(
+        inst_fallback.lines().any(|l| l.starts_with("latest")),
+        "got: {inst_fallback}"
+    );
+    assert!(
+        inst_fallback.lines().any(|l| l.starts_with("8.5")),
+        "got: {inst_fallback}"
+    );
+    assert!(
+        inst_fallback.lines().any(|l| l.starts_with("8.4")),
+        "got: {inst_fallback}"
+    );
+    assert!(
+        !inst_fallback.contains("random-cwd-file.txt"),
+        "cwd leaked: {inst_fallback}"
+    );
+
+    let cache_dir = root.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(
+        cache_dir.join("releases.json"),
+        r#"{"fetched_at":"2027-01-01T00:00:00Z","releases":[{"version":"8.7.0","filename":"php-8.7.0.tar.xz","url":"https://example.invalid/php-8.7.0.tar.xz"}]}"#,
+    )
+    .unwrap();
+    let inst_cached = run_complete("phpup install ");
+    assert!(
+        inst_cached.lines().any(|l| l.starts_with("latest")),
+        "got: {inst_cached}"
+    );
+    assert!(
+        inst_cached.lines().any(|l| l.starts_with("8.7")),
+        "got: {inst_cached}"
     );
 }
 
