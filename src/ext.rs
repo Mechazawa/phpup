@@ -380,15 +380,16 @@ pub fn install_extension(
             "make"
         };
         let total_targets = ui::estimate_make_targets(&ext_src_dir);
-        ui::run_command_with_progress(
-            Command::new(make_bin)
-                .arg(format!("-j{jobs}"))
-                .current_dir(&ext_src_dir),
+        ui::run_make_with_progress(
+            make_bin,
+            &[],
+            jobs,
+            &ext_src_dir,
             &env,
             &log_path,
             opts.verbose,
             &format!("Compiling extension {}", fetched.ext_name),
-            ProgressMode::Make { total_targets },
+            total_targets,
         )?;
         ui::run_command_with_progress(
             Command::new(make_bin)

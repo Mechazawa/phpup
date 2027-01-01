@@ -1087,14 +1087,16 @@ fn run_compile_and_install(
         "make"
     };
     let total_targets = ui::estimate_make_targets(src_dir);
-    let mut make_cmd = Command::new(make_bin);
-    make_cmd.arg(format!("-j{}", plan.jobs));
-    if plan.static_build && cfg!(target_os = "linux") {
-        make_cmd.arg("EXTRA_LDFLAGS_PROGRAM=-all-static");
-    }
-    make_cmd.current_dir(src_dir);
-    ui::run_command_with_progress(
-        &mut make_cmd,
+    let extra_make_args: &[&str] = if plan.static_build && cfg!(target_os = "linux") {
+        &["EXTRA_LDFLAGS_PROGRAM=-all-static"]
+    } else {
+        &[]
+    };
+    ui::run_make_with_progress(
+        make_bin,
+        extra_make_args,
+        plan.jobs,
+        src_dir,
         &plan.build_env,
         log_path,
         verbose,
@@ -1102,7 +1104,7 @@ fn run_compile_and_install(
             "Compiling PHP {} ({} jobs)",
             plan.resolved.version, plan.jobs
         ),
-        ProgressMode::Make { total_targets },
+        total_targets,
     )?;
 
     // Stop running FPM gracefully before swapping out an existing installation.

@@ -16,10 +16,16 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static INTERRUPT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SIGNAL_INIT: OnceLock<()> = OnceLock::new();
 
+struct ErrorSummaryEntry {
+    key: String,
+    first_line: String,
+    count: usize,
+}
+
 struct SharedState {
     log: fs::File,
     tail: VecDeque<String>,
-    errors: Vec<String>,
+    errors: Vec<ErrorSummaryEntry>,
     compiled_count: u64,
     install_count: u64,
 }
@@ -115,6 +121,124 @@ pub fn run_command_with_progress(
     title: &str,
     mode: ProgressMode,
 ) -> Result<Duration> {
+    run_command_inner(cmd, extra_env, log_path, verbose, title, mode, true)
+}
+
+/// Run `make`/`gmake` with `-j<jobs>`. When a parallel build fails, re-run once with `-j1`
+/// so interleaved diagnostics become readable, deduplicating repeated compiler errors.
+#[allow(clippy::too_many_arguments)]
+pub fn run_make_with_progress(
+    make_bin: &str,
+    extra_args: &[&str],
+    jobs: usize,
+    work_dir: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+    log_path: &Path,
+    verbose: bool,
+    title: &str,
+    total_targets: Option<u64>,
+) -> Result<Duration> {
+    let mut cmd = Command::new(make_bin);
+    cmd.arg(format!("-j{jobs}"))
+        .args(extra_args)
+        .current_dir(work_dir);
+    let res = run_command_inner(
+        &mut cmd,
+        env,
+        log_path,
+        verbose,
+        title,
+        ProgressMode::Make { total_targets },
+        jobs <= 1,
+    );
+    if res.is_ok() || jobs <= 1 || is_interrupted() {
+        return res;
+    }
+
+    eprintln!("  Re-running `{make_bin} -j1` for clean error output...");
+    if let Ok(mut log_file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(
+            log_file,
+            "\n--- phpup: re-running with -j1 for diagnostics ---"
+        );
+    }
+    let mut serial_cmd = Command::new(make_bin);
+    serial_cmd.arg("-j1").args(extra_args).current_dir(work_dir);
+    run_command_inner(
+        &mut serial_cmd,
+        env,
+        log_path,
+        verbose,
+        &format!("{title} (-j1)"),
+        ProgressMode::Spinner,
+        true,
+    )
+}
+
+fn error_dedup_key(line: &str) -> String {
+    let trimmed = line.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let slice = [
+        ": fatal error:",
+        ": error:",
+        "fatal error:",
+        "error:",
+        "undefined reference to",
+    ]
+    .iter()
+    .filter_map(|marker| {
+        lower.find(marker).map(|idx| {
+            let start = if marker.starts_with(": ") {
+                idx + 2
+            } else {
+                idx
+            };
+            &lower[start..]
+        })
+    })
+    .min_by_key(|s| lower.len() - s.len())
+    .unwrap_or(lower.as_str());
+    slice.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn push_dedup_error(errors: &mut Vec<ErrorSummaryEntry>, line: &str, max_unique: usize) {
+    let key = error_dedup_key(line);
+    if let Some(existing) = errors.iter_mut().find(|e| e.key == key) {
+        existing.count += 1;
+    } else if errors.len() < max_unique {
+        errors.push(ErrorSummaryEntry {
+            key,
+            first_line: line.to_owned(),
+            count: 1,
+        });
+    }
+}
+
+fn format_error_entry(entry: &ErrorSummaryEntry) -> String {
+    if entry.count > 1 {
+        format!("{} (+{} similar)", entry.first_line, entry.count - 1)
+    } else {
+        entry.first_line.clone()
+    }
+}
+
+pub fn dedup_error_lines(lines: &[String], max_unique: usize) -> Vec<String> {
+    let mut entries: Vec<ErrorSummaryEntry> = Vec::new();
+    for line in lines {
+        push_dedup_error(&mut entries, line, max_unique);
+    }
+    entries.iter().map(format_error_entry).collect()
+}
+
+fn run_command_inner(
+    cmd: &mut Command,
+    extra_env: &std::collections::BTreeMap<String, String>,
+    log_path: &Path,
+    verbose: bool,
+    title: &str,
+    mode: ProgressMode,
+    print_failure_summary: bool,
+) -> Result<Duration> {
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -167,9 +291,17 @@ pub fn run_command_with_progress(
     };
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Failed to start '{title}'"))?;
+    let mut attempt = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            res => break res,
+        }
+    }
+    .with_context(|| format!("Failed to start '{title}'"))?;
     let stdout = child
         .stdout
         .take()
@@ -201,8 +333,8 @@ pub fn run_command_with_progress(
         }
         guard.tail.push_back(line.clone());
 
-        if is_error_line(&line) && guard.errors.len() < 15 && !guard.errors.contains(&line) {
-            guard.errors.push(line.clone());
+        if is_error_line(&line) {
+            push_dedup_error(&mut guard.errors, &line, 15);
         }
 
         if is_tty {
@@ -303,34 +435,37 @@ pub fn run_command_with_progress(
             style("✗").red().bold(),
             format_duration(elapsed)
         );
-        let guard = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.errors.is_empty() {
-            eprintln!("{}", style("--- detected errors ---").red().bold());
-            for err in &guard.errors {
-                eprintln!("  {err}");
+        if print_failure_summary {
+            let guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.errors.is_empty() {
+                eprintln!("{}", style("--- detected errors ---").red().bold());
+                for err in &guard.errors {
+                    eprintln!("  {}", format_error_entry(err));
+                }
             }
-        }
-        if mode == ProgressMode::Configure
-            && guard
-                .errors
-                .iter()
-                .any(|e| e.to_ascii_lowercase().contains("configure: error:"))
-        {
-            eprintln!(
-                "{} run `phpup doctor` to check missing libraries and get an install command",
-                style("hint:").yellow().bold()
-            );
-        }
-        if !guard.tail.is_empty() {
-            eprintln!("{}", style("--- last 30 lines ---").dim());
-            let skip = guard.tail.len().saturating_sub(30);
-            for line in guard.tail.iter().skip(skip) {
-                eprintln!("  {line}");
+            if mode == ProgressMode::Configure
+                && guard.errors.iter().any(|e| {
+                    e.first_line
+                        .to_ascii_lowercase()
+                        .contains("configure: error:")
+                })
+            {
+                eprintln!(
+                    "{} run `phpup doctor` to check missing libraries and get an install command",
+                    style("hint:").yellow().bold()
+                );
             }
+            if !guard.tail.is_empty() {
+                eprintln!("{}", style("--- last 30 lines ---").dim());
+                let skip = guard.tail.len().saturating_sub(30);
+                for line in guard.tail.iter().skip(skip) {
+                    eprintln!("  {line}");
+                }
+            }
+            eprintln!("  Full log: {}", log_path.display());
         }
-        eprintln!("  Full log: {}", log_path.display());
         Err(anyhow!("{title} failed ({status})"))
     }
 }
@@ -618,5 +753,83 @@ OTHER_VAR = ignore_me.lo
         )
         .unwrap_err();
         assert!(err.to_string().contains("Test fail"));
+    }
+
+    #[test]
+    fn deduplicates_repeated_compiler_errors_across_locations() {
+        let lines = vec![
+            "imagick.c:10:5: error: use of undeclared identifier 'XtOffsetOf'".to_owned(),
+            "imagick.c:25:5: error: use of undeclared identifier 'XtOffsetOf'".to_owned(),
+            "imagick_class.c:88:9: error:  use of undeclared identifier 'XtOffsetOf'".to_owned(),
+            "imagickdraw_class.c:12:3: error: use of undeclared identifier 'XtOffsetOf'".to_owned(),
+            "imagick.c:100:1: fatal error: 'missing.h' file not found".to_owned(),
+        ];
+        let deduped = dedup_error_lines(&lines, 15);
+        assert_eq!(deduped.len(), 2);
+        assert!(deduped[0].ends_with("(+3 similar)"), "got: {}", deduped[0]);
+        assert!(!deduped[1].contains("similar"), "got: {}", deduped[1]);
+    }
+
+    #[test]
+    fn run_make_with_progress_retries_serially_on_parallel_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let write_script = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            fs::write(&p, body).unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let fail_make = write_script(
+            "make-fail",
+            "#!/bin/sh\nif [ \"$1\" = \"-j1\" ]; then\n  echo 'a.c:1: error: boom' >&2\n  exit 2\nfi\necho 'interleaved error' >&2\nexit 2\n",
+        );
+        let fail_log = tmp.path().join("fail.log");
+        let err = run_make_with_progress(
+            fail_make.to_str().unwrap(),
+            &[],
+            4,
+            tmp.path(),
+            &BTreeMap::new(),
+            &fail_log,
+            false,
+            "Compile fail",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("(-j1)"), "got: {err}");
+        let log_txt = fs::read_to_string(&fail_log).unwrap();
+        assert!(
+            log_txt.contains("re-running with -j1"),
+            "missing retry marker in log: {log_txt}"
+        );
+        assert!(
+            log_txt.contains("a.c:1: error: boom"),
+            "missing -j1 error in log: {log_txt}"
+        );
+
+        let recover_make = write_script(
+            "make-recover",
+            "#!/bin/sh\nif [ \"$1\" = \"-j1\" ]; then\n  echo 'recovered' >&2\n  exit 0\nfi\nexit 2\n",
+        );
+        let recover_log = tmp.path().join("recover.log");
+        run_make_with_progress(
+            recover_make.to_str().unwrap(),
+            &[],
+            4,
+            tmp.path(),
+            &BTreeMap::new(),
+            &recover_log,
+            false,
+            "Compile recover",
+            None,
+        )
+        .unwrap();
+        let rec_log = fs::read_to_string(&recover_log).unwrap();
+        assert!(rec_log.contains("recovered"), "got: {rec_log}");
     }
 }
