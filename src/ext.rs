@@ -475,7 +475,7 @@ pub fn install_extension(
 
     let installed = InstalledExtension {
         name: fetched.ext_name.clone(),
-        spec: raw_spec.to_owned(),
+        spec: fetched.resolved_spec.unwrap_or_else(|| raw_spec.to_owned()),
         version: fetched.version.clone(),
         source: fetched.source_kind,
         zend: fetched.zend,
@@ -623,6 +623,7 @@ pub fn matches_ext_ini(filename: &str, ext_name: &str) -> bool {
 struct FetchedExtension {
     ext_name: String,
     version: Option<String>,
+    resolved_spec: Option<String>,
     source_kind: String,
     zend: bool,
     priority: u8,
@@ -649,6 +650,7 @@ fn fetch_extension_source(
             Ok(FetchedExtension {
                 ext_name,
                 version: None,
+                resolved_spec: None,
                 source_kind: "local".to_owned(),
                 zend: false,
                 priority: 20,
@@ -659,12 +661,22 @@ fn fetch_extension_source(
             let url = format!("https://github.com/{repo}/archive/{reference}.tar.gz");
             let archive = work_dir.join("ext-github.tar.gz");
             releases::download_file(client, &url, &archive, None, repo)?;
+            let resolved_sha = extract_github_tarball_commit_sha(&archive)
+                .or_else(|| resolve_github_commit_sha_api(client, repo, reference));
             let src_dir = extract_tarball_into(&archive, &work_dir.join("src"))?;
             let ext_name = spec.display_name().to_ascii_lowercase();
             let zend = ext_name == "xdebug" || ext_name == "ddtrace";
+            let (version, resolved_spec) = match resolved_sha {
+                Some(sha) => (
+                    Some(format_github_ext_version(reference, &sha)),
+                    Some(format!("github:{repo}@{sha}")),
+                ),
+                None => (Some(reference.clone()), None),
+            };
             Ok(FetchedExtension {
                 ext_name,
-                version: Some(reference.clone()),
+                version,
+                resolved_spec,
                 source_kind: "github".to_owned(),
                 zend,
                 priority: if zend { 90 } else { 20 },
@@ -744,6 +756,7 @@ fn fetch_bundled_extension(
     Ok(FetchedExtension {
         ext_name: name.to_ascii_lowercase(),
         version: Some(target_php.to_string()),
+        resolved_spec: None,
         source_kind: "bundled".to_owned(),
         zend: is_opcache,
         priority: if is_opcache { 10 } else { 20 },
@@ -837,6 +850,7 @@ fn fetch_pecl_extension(
     Ok(FetchedExtension {
         ext_name,
         version: Some(version),
+        resolved_spec: None,
         source_kind: "pecl".to_owned(),
         zend,
         priority: if zend { 90 } else { 20 },
@@ -1052,6 +1066,7 @@ fn fetch_pie_extension(
     Ok(FetchedExtension {
         ext_name,
         version: Some(chosen_ver.to_string()),
+        resolved_spec: None,
         source_kind: "pie".to_owned(),
         zend,
         priority,
@@ -1303,6 +1318,84 @@ pub fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}
         }
+    }
+}
+
+fn extract_tar_pax_commit_sha(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 1024 || bytes[156] != b'g' {
+        return None;
+    }
+    let payload = std::str::from_utf8(&bytes[512..1024]).ok()?;
+    let idx = payload.find("comment=")?;
+    let rest = &payload[idx + "comment=".len()..];
+    let candidate = rest.split(['\n', '\0']).next().unwrap_or("").trim();
+    if candidate.len() == 40 && candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(candidate.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn extract_github_tarball_commit_sha(archive: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = Command::new("gzip")
+        .arg("-dc")
+        .arg(archive)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut buf = [0u8; 2048];
+    let mut total = 0usize;
+    if let Some(mut stdout) = child.stdout.take() {
+        while total < buf.len() {
+            match stdout.read(&mut buf[total..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total += n,
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    extract_tar_pax_commit_sha(&buf[..total])
+}
+
+fn resolve_github_commit_sha_api(
+    client: &reqwest::blocking::Client,
+    repo: &str,
+    reference: &str,
+) -> Option<String> {
+    let url = format!("https://api.github.com/repos/{repo}/commits/{reference}");
+    let mut req = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github.sha");
+    if let Ok(tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            req = req.bearer_auth(trimmed);
+        }
+    }
+    let resp = req.send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().ok()?;
+    let sha = text.trim();
+    if sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(sha.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn format_github_ext_version(reference: &str, sha: &str) -> String {
+    let short = &sha[..12.min(sha.len())];
+    if reference.eq_ignore_ascii_case("HEAD") || sha.starts_with(&reference.to_ascii_lowercase()) {
+        short.to_owned()
+    } else {
+        format!("{reference}@{short}")
     }
 }
 
@@ -1621,6 +1714,35 @@ mod tests {
         assert_eq!(
             pecl_failure_hint("github:Imagick/imagick", "8.6.1", None),
             None
+        );
+    }
+
+    #[test]
+    fn extracts_commit_sha_from_git_archive_pax_header() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut tar = vec![0u8; 1024];
+        tar[156] = b'g';
+        let entry = format!("52 comment={sha}\n");
+        tar[512..512 + entry.len()].copy_from_slice(entry.as_bytes());
+        assert_eq!(extract_tar_pax_commit_sha(&tar).as_deref(), Some(sha));
+
+        tar[156] = b'0';
+        assert_eq!(extract_tar_pax_commit_sha(&tar), None);
+        assert_eq!(extract_tar_pax_commit_sha(&tar[..512]), None);
+    }
+
+    #[test]
+    fn formats_github_extension_versions() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(format_github_ext_version("HEAD", sha), "0123456789ab");
+        assert_eq!(format_github_ext_version(sha, sha), "0123456789ab");
+        assert_eq!(
+            format_github_ext_version("0123456789ab", sha),
+            "0123456789ab"
+        );
+        assert_eq!(
+            format_github_ext_version("master", sha),
+            "master@0123456789ab"
         );
     }
 }
