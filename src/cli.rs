@@ -1569,9 +1569,27 @@ function __phpup_install_specs
     end
 end
 
+function __phpup_profiles
+    set -l root "$HOME/.phpup"
+    if set -q PHPUP_ROOT; and test -n "$PHPUP_ROOT"
+        set root "$PHPUP_ROOT"
+    end
+    begin
+        printf '%s\n' default minimal
+        if test -r "$root/config.toml"
+            string match -r -- '^\s*\[profiles\.([A-Za-z0-9_-]+)\]\s*(?:#.*)?$' < "$root/config.toml" | string match -rv -- '^\s*\['
+            string match -r -- '^\s*\[profiles\."([^"\\\\]+)"\]\s*(?:#.*)?$' < "$root/config.toml" | string match -rv -- '^\s*\['
+        end
+    end | sort -u
+end
+
 complete -c phpup -n "__fish_phpup_using_subcommand install" -f -a '(__phpup_install_specs)'
 complete -c phpup -n "__fish_phpup_using_subcommand install" -l from -r -f -a '(__phpup_installed_versions)'
 complete -c phpup -n "__fish_phpup_using_subcommand install" -l sapi -r -f -a 'cli fpm cgi cli,fpm cli,fpm,cgi'
+complete -c phpup -n "__fish_phpup_using_subcommand install doctor" -l profile -r -f -a '(__phpup_profiles)'
+complete -c phpup -n "__fish_phpup_using_subcommand profile; and __fish_seen_subcommand_from show" -f -a '(__phpup_profiles)'
+complete -c phpup -n "__fish_phpup_using_subcommand profile; and __fish_seen_subcommand_from save" -l from -r -f -a '(__phpup_installed_versions)'
+complete -c phpup -n "__fish_phpup_using_subcommand ini; and __fish_seen_subcommand_from path edit set unset" -l sapi -r -f -a 'cli fpm cgi'
 complete -c phpup -n "__fish_phpup_using_subcommand use default switch" -f -a '(__phpup_installed_versions)'
 complete -c phpup -n "__fish_phpup_using_subcommand use default switch" -f -a 'system'
 complete -c phpup -n "__fish_phpup_using_subcommand info uninstall rm remove upgrade up rebuild doctor" -f -a '(__phpup_installed_versions)'

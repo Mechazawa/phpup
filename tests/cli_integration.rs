@@ -1903,6 +1903,89 @@ fn cli_fish_completions_include_installed_versions() {
         inst_cached.lines().any(|l| l.starts_with("8.7")),
         "got: {inst_cached}"
     );
+
+    fs::write(
+        root.path().join("config.toml"),
+        r#"[profiles.web] # custom profile
+sapis = ["cli", "fpm"]
+[profiles.web.ini]
+memory_limit = "512M"
+[profiles."my.web"]
+sapis = ["cli"]
+# [profiles.commented]
+"#,
+    )
+    .unwrap();
+
+    let inst_profile = run_complete("phpup install --profile ");
+    for expected in ["default", "minimal", "web", "my.web"] {
+        assert!(
+            inst_profile
+                .lines()
+                .any(|l| l.split('\t').next() == Some(expected)),
+            "missing '{expected}' in install --profile: {inst_profile}"
+        );
+    }
+    for unwanted in ["web.ini", "commented", "random-cwd-file.txt"] {
+        assert!(
+            !inst_profile.contains(unwanted),
+            "unexpected '{unwanted}' in install --profile: {inst_profile}"
+        );
+    }
+
+    let doc_profile = run_complete("phpup doctor --profile ");
+    for expected in ["default", "minimal", "web"] {
+        assert!(
+            doc_profile
+                .lines()
+                .any(|l| l.split('\t').next() == Some(expected)),
+            "missing '{expected}' in doctor --profile: {doc_profile}"
+        );
+    }
+    assert!(
+        !doc_profile.contains("random-cwd-file.txt"),
+        "cwd leaked in doctor --profile: {doc_profile}"
+    );
+
+    let prof_show = run_complete("phpup profile show ");
+    for expected in ["default", "minimal", "web"] {
+        assert!(
+            prof_show
+                .lines()
+                .any(|l| l.split('\t').next() == Some(expected)),
+            "missing '{expected}' in profile show: {prof_show}"
+        );
+    }
+    assert!(
+        !prof_show.contains("random-cwd-file.txt"),
+        "cwd leaked in profile show: {prof_show}"
+    );
+
+    let prof_save_from = run_complete("phpup profile save web --from ");
+    assert!(
+        prof_save_from
+            .lines()
+            .any(|l| l.split('\t').next() == Some("8.4.5")),
+        "missing '8.4.5' in profile save --from: {prof_save_from}"
+    );
+    assert!(
+        !prof_save_from.contains("random-cwd-file.txt"),
+        "cwd leaked in profile save --from: {prof_save_from}"
+    );
+
+    let ini_sapi = run_complete("phpup ini set --sapi ");
+    for expected in ["cli", "fpm", "cgi"] {
+        assert!(
+            ini_sapi
+                .lines()
+                .any(|l| l.split('\t').next() == Some(expected)),
+            "missing '{expected}' in ini set --sapi: {ini_sapi}"
+        );
+    }
+    assert!(
+        !ini_sapi.contains("random-cwd-file.txt"),
+        "cwd leaked in ini set --sapi: {ini_sapi}"
+    );
 }
 
 #[test]
