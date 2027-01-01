@@ -425,6 +425,64 @@ fn cli_generated_bash_init_and_installer_pass_syntax_check() {
         "bash -eu source init.sh failed: {}",
         String::from_utf8_lossy(&bash_run.stderr)
     );
+
+    // Notify-enabled bash init passes syntax check and stays quiet in non-interactive shells.
+    let notify_init = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args([
+            "init",
+            "bash",
+            "--auto",
+            "--notify-switch",
+            "--notify-missing",
+            "--prompt",
+        ])
+        .output()
+        .unwrap();
+    assert!(notify_init.status.success());
+    let notify_script = root.path().join("init-notify.sh");
+    fs::write(&notify_script, &notify_init.stdout).unwrap();
+    let notify_syntax = Command::new("bash")
+        .args(["-n", notify_script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        notify_syntax.status.success(),
+        "bash -n init-notify.sh failed: {}",
+        String::from_utf8_lossy(&notify_syntax.stderr)
+    );
+    let unmatched = TempDir::new().unwrap();
+    fs::write(
+        unmatched.path().join("composer.json"),
+        r#"{ "require": { "php": "7.4.*" } }"#,
+    )
+    .unwrap();
+    let notify_run = Command::new("bash")
+        .current_dir(unmatched.path())
+        .env("PHPUP_ROOT", root.path())
+        .env(
+            "PATH",
+            format!(
+                "{}:/usr/bin:/bin",
+                Path::new(phpup_bin()).parent().unwrap().display()
+            ),
+        )
+        .args([
+            "-eu",
+            "-c",
+            &format!(
+                "source '{}' && __phpup_prompt",
+                notify_script.to_str().unwrap()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        notify_run.status.success(),
+        "bash -eu source init-notify.sh failed: {}",
+        String::from_utf8_lossy(&notify_run.stderr)
+    );
+    assert_eq!(notify_run.stderr, b"");
 }
 
 #[test]
@@ -1063,8 +1121,16 @@ fn cli_auto_hook_notifications_switch_revert_and_missing() {
     assert!(init_out.status.success());
     let init_txt = String::from_utf8_lossy(&init_out.stdout);
     assert!(
+        init_txt.contains("if status is-interactive"),
+        "got: {init_txt}"
+    );
+    assert!(
         init_txt
             .contains("phpup auto --quiet --notify-switch --notify-missing >/dev/null; or true"),
+        "got: {init_txt}"
+    );
+    assert!(
+        init_txt.contains("phpup auto --quiet >/dev/null 2>&1; or true"),
         "got: {init_txt}"
     );
 

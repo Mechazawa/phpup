@@ -254,18 +254,16 @@ pub struct InitOptions {
 pub fn render_init_script(paths: &PhpUpPaths, shell: ShellKind, opts: InitOptions) -> String {
     let root = paths.root().to_string_lossy();
     let esc_root = shell_escape_single(&root);
-    let mut hook_cmd = String::from("phpup auto --quiet");
+    let has_notify = opts.notify_switch || opts.notify_missing;
+    let mut notify_hook_cmd = String::from("phpup auto --quiet");
     if opts.notify_switch {
-        hook_cmd.push_str(" --notify-switch");
+        notify_hook_cmd.push_str(" --notify-switch");
     }
     if opts.notify_missing {
-        hook_cmd.push_str(" --notify-missing");
+        notify_hook_cmd.push_str(" --notify-missing");
     }
-    if opts.notify_switch || opts.notify_missing {
-        hook_cmd.push_str(" >/dev/null");
-    } else {
-        hook_cmd.push_str(" >/dev/null 2>&1");
-    }
+    notify_hook_cmd.push_str(" >/dev/null");
+    let silent_hook_cmd = "phpup auto --quiet >/dev/null 2>&1";
 
     match shell {
         ShellKind::Bash => {
@@ -298,14 +296,18 @@ phpup() {{
 "#
             );
             if opts.auto_hook {
-                let _ = write!(
-                    s,
-                    r#"
+                if has_notify {
+                    let _ = write!(
+                        s,
+                        r#"
 __phpup_last_dir=""
 __phpup_auto_hook() {{
   if [ "$PWD" != "${{__phpup_last_dir:-}}" ]; then
     __phpup_last_dir="$PWD"
-    {hook_cmd} || true
+    case "$-" in
+      *i*) {notify_hook_cmd} || true ;;
+      *) {silent_hook_cmd} || true ;;
+    esac
   fi
 }}
 case ";${{PROMPT_COMMAND:-}};" in
@@ -314,7 +316,26 @@ case ";${{PROMPT_COMMAND:-}};" in
 esac
 __phpup_auto_hook
 "#
-                );
+                    );
+                } else {
+                    let _ = write!(
+                        s,
+                        r#"
+__phpup_last_dir=""
+__phpup_auto_hook() {{
+  if [ "$PWD" != "${{__phpup_last_dir:-}}" ]; then
+    __phpup_last_dir="$PWD"
+    {silent_hook_cmd} || true
+  fi
+}}
+case ";${{PROMPT_COMMAND:-}};" in
+  *";__phpup_auto_hook;"*) ;;
+  *) PROMPT_COMMAND="__phpup_auto_hook${{PROMPT_COMMAND:+;$PROMPT_COMMAND}}" ;;
+esac
+__phpup_auto_hook
+"#
+                    );
+                }
             }
             if opts.prompt {
                 s.push_str(
@@ -362,17 +383,35 @@ phpup() {{
 "#
             );
             if opts.auto_hook {
-                let _ = write!(
-                    s,
-                    r"
+                if has_notify {
+                    let _ = write!(
+                        s,
+                        r"
 autoload -U add-zsh-hook
 __phpup_auto_hook() {{
-  {hook_cmd} || true
+  if [[ -o interactive ]]; then
+    {notify_hook_cmd} || true
+  else
+    {silent_hook_cmd} || true
+  fi
 }}
 add-zsh-hook chpwd __phpup_auto_hook
 __phpup_auto_hook
 "
-                );
+                    );
+                } else {
+                    let _ = write!(
+                        s,
+                        r"
+autoload -U add-zsh-hook
+__phpup_auto_hook() {{
+  {silent_hook_cmd} || true
+}}
+add-zsh-hook chpwd __phpup_auto_hook
+__phpup_auto_hook
+"
+                    );
+                }
             }
             if opts.prompt {
                 s.push_str(
@@ -419,16 +458,33 @@ end
 "#
             );
             if opts.auto_hook {
-                let _ = write!(
-                    s,
-                    r"
+                if has_notify {
+                    let _ = write!(
+                        s,
+                        r"
 function __phpup_auto_hook --on-variable PWD --description 'Auto-switch PHP on directory change'
     status --is-command-substitution; and return
-    {hook_cmd}; or true
+    if status is-interactive
+        {notify_hook_cmd}; or true
+    else
+        {silent_hook_cmd}; or true
+    end
 end
 __phpup_auto_hook
 "
-                );
+                    );
+                } else {
+                    let _ = write!(
+                        s,
+                        r"
+function __phpup_auto_hook --on-variable PWD --description 'Auto-switch PHP on directory change'
+    status --is-command-substitution; and return
+    {silent_hook_cmd}; or true
+end
+__phpup_auto_hook
+"
+                    );
+                }
             }
             if opts.prompt {
                 s.push_str(
@@ -513,14 +569,26 @@ mod tests {
             notify_switch: true,
             notify_missing: true,
         };
-        for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
+        for (shell, guard) in [
+            (ShellKind::Bash, "case \"$-\" in"),
+            (ShellKind::Zsh, "[[ -o interactive ]]"),
+            (ShellKind::Fish, "if status is-interactive"),
+        ] {
             let script = render_init_script(&paths, shell, notify_opts);
+            assert!(
+                script.contains(guard),
+                "expected interactive guard `{guard}` in: {script}"
+            );
             assert!(
                 script.contains("phpup auto --quiet --notify-switch --notify-missing >/dev/null"),
                 "got: {script}"
             );
             assert!(!script
                 .contains("phpup auto --quiet --notify-switch --notify-missing >/dev/null 2>&1"));
+            assert!(
+                script.contains("phpup auto --quiet >/dev/null 2>&1"),
+                "expected silent non-interactive fallback in: {script}"
+            );
         }
     }
 
