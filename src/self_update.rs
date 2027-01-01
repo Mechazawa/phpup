@@ -281,6 +281,11 @@ pub fn run_self_update(paths: &PhpUpPaths, opts: &SelfUpdateOptions) -> Result<(
         Some(&expected_sha256),
         &archive_name,
     )?;
+    eprintln!(
+        "{} SHA-256 checksum verified ({})",
+        style("✓").green().bold(),
+        &expected_sha256[..12]
+    );
 
     verify_provenance(&archive_path, opts.verify_attestation)?;
 
