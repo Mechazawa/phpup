@@ -1106,6 +1106,18 @@ fn cli_auto_hook_notifications_switch_revert_and_missing() {
     create_mock_php(root.path(), "8.3.12", "8.3.12", &["Core"]);
     fs::write(root.path().join("default"), "8.4.5\n").unwrap();
 
+    // init --help advertises the notify flags.
+    let help_out = Command::new(phpup_bin())
+        .args(["init", "--help"])
+        .output()
+        .unwrap();
+    assert!(help_out.status.success());
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    assert!(
+        help_txt.contains("--notify-switch --notify-missing"),
+        "got: {help_txt}"
+    );
+
     // init fish emits flags and keeps stderr open when notify flags are set.
     let init_out = Command::new(phpup_bin())
         .env("PHPUP_ROOT", root.path())

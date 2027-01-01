@@ -334,7 +334,7 @@ pub fn run_doctor(
             format!("eval \"$(phpup init {sh} --auto --prompt)\"")
         };
         println!(
-            "  PATH hook:    {} (add `{hint}` to your shell profile)",
+            "  PATH hook:    {} (add `{hint}` to your shell profile; pass `--notify-switch --notify-missing` for cd-hook notices)",
             style("not detected").yellow()
         );
     }

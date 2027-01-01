@@ -343,7 +343,7 @@ pub enum Commands {
 
     /// Print shell initialization script
     #[command(
-        after_help = "Examples:\n  eval \"$(phpup init zsh --auto --prompt)\"\n  eval \"$(phpup init bash --auto --prompt)\"\n  phpup init fish --auto --prompt | source"
+        after_help = "Examples:\n  eval \"$(phpup init zsh --auto --prompt)\"\n  eval \"$(phpup init bash --auto --prompt)\"\n  phpup init fish --auto --prompt | source\n  phpup init fish --auto --notify-switch --notify-missing --prompt | source"
     )]
     Init {
         #[arg(value_enum)]
