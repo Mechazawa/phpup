@@ -348,7 +348,24 @@ pub fn run_auto(paths: &PhpUpPaths, opts: &AutoOptions) -> Result<()> {
         None => std::env::current_dir()?,
     };
 
-    let detection = detect_project(&start, !opts.no_dev)?;
+    let detection = match detect_project(&start, !opts.no_dev) {
+        Ok(d) => d,
+        Err(err) if opts.quiet => {
+            if std::env::var("PHPUP_AUTO_ACTIVE").as_deref() == Ok("1") {
+                revert_auto_switch(paths, opts, None)?;
+            } else if std::env::var("PHPUP_AUTO_MISSING_DIR").is_ok_and(|s| !s.is_empty()) {
+                shell::write_missing_dir_env_file(None)?;
+            }
+            if opts.notify_missing || opts.notify_switch {
+                eprintln!(
+                    "{} failed to parse project config: {err:#}",
+                    style("phpup:").yellow().bold()
+                );
+            }
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
     let Some(det) = detection else {
         // When leaving a project directory via the shell `cd` hook, revert if phpup auto switched it.
         if opts.quiet {

@@ -987,6 +987,49 @@ fn cli_nested_shell_phpup_off_and_manual_override_restore() {
 }
 
 #[test]
+fn cli_auto_quiet_reverts_on_broken_composer_json() {
+    let root = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core"]);
+    create_mock_php(root.path(), "8.3.12", "8.3.12", &["Core"]);
+    fs::write(root.path().join("default"), "8.4.5\n").unwrap();
+
+    let broken = TempDir::new().unwrap();
+    fs::write(broken.path().join("composer.json"), "{ invalid json").unwrap();
+
+    let env_file = root.path().join("env.sh");
+    let out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .env("PHPUP_SHELL", "bash")
+        .env("PHPUP_ENV_FILE", &env_file)
+        .env("PHPUP_ACTIVE", "8.3.12")
+        .env("PHPUP_AUTO_ACTIVE", "1")
+        .args([
+            "auto",
+            "--quiet",
+            "--notify-switch",
+            "--notify-missing",
+            "--dir",
+        ])
+        .arg(broken.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("failed to parse project config"), "got: {err}");
+    let env_txt = fs::read_to_string(&env_file).unwrap();
+    assert!(env_txt.contains("current/bin"), "got: {env_txt}");
+    assert!(env_txt.contains("unset PHPUP_ACTIVE"), "got: {env_txt}");
+    assert!(
+        env_txt.contains("unset PHPUP_AUTO_ACTIVE"),
+        "got: {env_txt}"
+    );
+}
+
+#[test]
 fn cli_install_dry_run_and_doctor_honor_lib_dirs() {
     let root = TempDir::new().unwrap();
     let lib_prefix = TempDir::new().unwrap();
