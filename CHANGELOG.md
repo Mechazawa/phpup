@@ -4,6 +4,17 @@ All notable changes to `phpup` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2027-01-01
+
+### Added
+- **SHA-256 verification confirmation in `phpup self-update`**: prints `✓ SHA-256 checksum verified (<hash>)` after verifying the downloaded release archive.
+- **Notify flag examples and hints**: added `--notify-switch --notify-missing` to `phpup init --help` and the `phpup doctor` `PATH hook` hint.
+
+### Fixed
+- **Per-project deduplication for `--notify-missing` and constraint spacing**: tracks `PHPUP_AUTO_MISSING_DIR` across subdirectories of an unmatched project (clearing it on project exit, switch, or `phpup exec`) and removes the double space in grouped constraint formatting (`7.4.* (composer.json)`).
+- **Interactive-only auto-hook notices**: gates `--notify-switch` and `--notify-missing` notices behind interactive shell checks (`status is-interactive` in Fish, `[[ -o interactive ]]` in Zsh, `case "$-" in *i*)` in Bash) while preserving silent `PATH` switching in non-interactive shells.
+- **Transient `ETXTBSY` retries**: retries `ExecutableFileBusy` errors when probing PHP binaries in health checks and loaded-module lookups.
+
 ## [1.2.0] - 2026-12-31
 
 ### Changed
