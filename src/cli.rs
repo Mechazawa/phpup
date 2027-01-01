@@ -511,6 +511,11 @@ pub enum IniCommands {
         base: bool,
     },
     /// Set a directive cleanly (recorded in manifest.toml for upgrades)
+    ///
+    /// Values with spaces or punctuation are quoted automatically while simple
+    /// literals and PHP bitwise constant expressions (e.g. `E_ALL & ~E_DEPRECATED`)
+    /// stay unquoted. Note that PHP still expands `${VAR}` environment references
+    /// inside quoted `php.ini` values.
     Set {
         key: String,
         #[arg(allow_hyphen_values = true)]

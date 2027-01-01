@@ -176,7 +176,10 @@ phpup ini list [version]
 phpup ini path [--sapi cli|fpm|cgi] [--base]
 phpup ini edit [--sapi cli|fpm|cgi] [--base]
 phpup ini set memory_limit 512M      # saved in conf.d and manifest.toml
+phpup ini unset memory_limit         # remove from conf.d and manifest.toml
 ```
+
+`phpup ini set` quotes values containing spaces or punctuation automatically while leaving simple literals and PHP bitwise constant expressions (such as `E_ALL & ~E_DEPRECATED`) unquoted. Note that PHP's `php.ini` parser still expands `${VAR}` environment variable references inside quoted values.
 
 ### `~/.phpup/config.toml`
 
