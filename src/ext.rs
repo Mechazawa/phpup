@@ -404,6 +404,20 @@ pub fn install_extension(
         Ok(())
     })();
 
+    if compile_res.is_err() && fetched.source_kind == "pecl" {
+        if let Some(repo) = suggest_github_repo_for_pecl(&fetched.ext_name, Some(&ext_src_dir)) {
+            eprintln!(
+                "{} PECL release failed to build; try upstream git source:\n  phpup ext install github:{repo} --php {version_name}",
+                style("hint:").yellow().bold()
+            );
+        } else {
+            eprintln!(
+                "{} PECL release failed to build; if upstream has a fix on git, try:\n  phpup ext install github:<owner>/<repo> --php {version_name}",
+                style("hint:").yellow().bold()
+            );
+        }
+    }
+
     let _ = fs::remove_dir_all(&work_dir);
     compile_res.with_context(|| {
         format!(
@@ -1284,6 +1298,123 @@ pub fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     }
 }
 
+fn known_pecl_github_repo(ext_name: &str) -> Option<&'static str> {
+    match ext_name.to_ascii_lowercase().as_str() {
+        "imagick" => Some("Imagick/imagick"),
+        "redis" => Some("phpredis/phpredis"),
+        "xdebug" => Some("xdebug/xdebug"),
+        "apcu" => Some("krakjoe/apcu"),
+        "memcached" => Some("php-memcached-dev/php-memcached"),
+        "mongodb" => Some("mongodb/mongo-php-driver"),
+        "igbinary" => Some("igbinary/igbinary"),
+        "msgpack" => Some("msgpack/msgpack-php"),
+        "yaml" => Some("php/pecl-file_formats-yaml"),
+        "amqp" => Some("php-amqp/php-amqp"),
+        "pcov" => Some("krakjoe/pcov"),
+        "swoole" => Some("swoole/swoole-src"),
+        "openswoole" => Some("openswoole/ext-openswoole"),
+        "rdkafka" => Some("arnaud-lb/php-rdkafka"),
+        "ast" => Some("nikic/php-ast"),
+        "ds" => Some("php-ds/ext-ds"),
+        "uv" => Some("amphp/ext-uv"),
+        "ssh2" => Some("php/pecl-networking-ssh2"),
+        "mailparse" => Some("php/pecl-mail-mailparse"),
+        "excimer" => Some("wikimedia/php-excimer"),
+        "opentelemetry" => Some("open-telemetry/opentelemetry-php-instrumentation"),
+        "zstd" => Some("kjdev/php-ext-zstd"),
+        "lz4" => Some("kjdev/php-ext-lz4"),
+        "brotli" => Some("kjdev/php-ext-brotli"),
+        "vips" => Some("libvips/php-vips-ext"),
+        "oauth" => Some("php/pecl-web_services-oauth"),
+        "gnupg" => Some("php-gnupg/php-gnupg"),
+        "maxminddb" => Some("maxmind/MaxMind-DB-Reader-php"),
+        "uuid" => Some("php/pecl-networking-uuid"),
+        "inotify" => Some("arnaud-lb/php-inotify"),
+        "ev" => Some("osmanov/pecl-ev"),
+        "event" => Some("osmanov/pecl-event"),
+        "decimal" => Some("php-decimal/ext-decimal"),
+        "xlswriter" => Some("viest/php-ext-xlswriter"),
+        "protobuf" => Some("protocolbuffers/protobuf"),
+        "grpc" => Some("grpc/grpc"),
+        "sqlsrv" | "pdo_sqlsrv" => Some("microsoft/msphpsql"),
+        _ => None,
+    }
+}
+
+fn is_valid_github_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn extract_github_repo_from_text(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(idx) = rest.find("github.com/") {
+        let before = &rest[..idx];
+        let after_host = &rest[idx + "github.com/".len()..];
+        rest = after_host;
+        if !(before.ends_with("https://") || before.ends_with("http://")) {
+            continue;
+        }
+        let mut parts = after_host.split('/');
+        let Some(owner) = parts.next() else {
+            continue;
+        };
+        let Some(raw_repo) = parts.next() else {
+            continue;
+        };
+        let repo = raw_repo
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-'))
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(".git")
+            .trim_end_matches(['.', ',', ';', ')', '>', '"', '\'']);
+        if is_valid_github_segment(owner) && is_valid_github_segment(repo) {
+            return Some(format!("{owner}/{repo}"));
+        }
+    }
+    None
+}
+
+pub fn suggest_github_repo_for_pecl(ext_name: &str, src_dir: Option<&Path>) -> Option<String> {
+    if let Some(known) = known_pecl_github_repo(ext_name) {
+        return Some(known.to_owned());
+    }
+    let dir = src_dir?;
+    for candidate in [
+        Some(dir.join("composer.json")),
+        Some(dir.join("package.xml")),
+        dir.parent().map(|p| p.join("package.xml")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(content) = fs::read_to_string(&candidate) {
+            if let Some(repo) = extract_github_repo_from_text(&content) {
+                return Some(repo);
+            }
+        }
+    }
+    None
+}
+
+pub fn pecl_failure_hint(
+    raw_spec: &str,
+    version_name: &str,
+    src_dir: Option<&Path>,
+) -> Option<String> {
+    let ExtSpec::Pecl { name, .. } = ExtSpec::parse(raw_spec).ok()? else {
+        return None;
+    };
+    let repo = suggest_github_repo_for_pecl(&name, src_dir)?;
+    Some(format!(
+        "phpup ext install github:{repo} --php {version_name}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1436,6 +1567,52 @@ mod tests {
                 ext_name: "foo".to_owned(),
                 is_zend: true
             })
+        );
+    }
+
+    #[test]
+    fn suggests_github_repo_and_hint_for_pecl_extensions() {
+        assert_eq!(known_pecl_github_repo("imagick"), Some("Imagick/imagick"));
+        assert_eq!(known_pecl_github_repo("REDIS"), Some("phpredis/phpredis"));
+        assert_eq!(known_pecl_github_repo("nonexistent_ext"), None);
+
+        assert_eq!(
+            extract_github_repo_from_text(
+                r#"{"homepage": "https://github.com/example-org/php-foo.git"}"#
+            )
+            .as_deref(),
+            Some("example-org/php-foo")
+        );
+        assert_eq!(
+            extract_github_repo_from_text(
+                r"<notes>Source: http://github.com/acme/bar-ext/issues</notes>"
+            )
+            .as_deref(),
+            Some("acme/bar-ext")
+        );
+        assert_eq!(
+            extract_github_repo_from_text("see github.com/ignored/no-scheme"),
+            None
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("package.xml"),
+            "<package><notes>https://github.com/myorg/my-ext</notes></package>",
+        )
+        .unwrap();
+        assert_eq!(
+            suggest_github_repo_for_pecl("custom_ext", Some(tmp.path())).as_deref(),
+            Some("myorg/my-ext")
+        );
+
+        assert_eq!(
+            pecl_failure_hint("imagick", "8.6.1", None).as_deref(),
+            Some("phpup ext install github:Imagick/imagick --php 8.6.1")
+        );
+        assert_eq!(
+            pecl_failure_hint("github:Imagick/imagick", "8.6.1", None),
+            None
         );
     }
 }
