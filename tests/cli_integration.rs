@@ -1783,3 +1783,20 @@ fn cli_exec_preserves_not_found_and_signal_exit_codes() {
         .unwrap();
     assert_eq!(sig_out.status.code(), Some(143));
 }
+
+#[test]
+fn cli_fish_completions_include_installed_versions() {
+    let out = Command::new(phpup_bin())
+        .args(["completions", "fish"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let txt = String::from_utf8_lossy(&out.stdout);
+    assert!(txt.contains("function __phpup_installed_versions"));
+    assert!(
+        txt.contains(
+            "complete -c phpup -n \"__fish_phpup_using_subcommand use default switch\" -f -a '(__phpup_installed_versions)'"
+        ),
+        "got:\n{txt}"
+    );
+}

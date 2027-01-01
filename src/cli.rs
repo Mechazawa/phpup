@@ -1534,6 +1534,37 @@ pub fn run() -> Result<()> {
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "phpup", &mut io::stdout());
+            if shell == Shell::Fish {
+                print!(
+                    r#"
+# Dynamic completions for installed PHP versions
+function __phpup_installed_versions
+    set -l root "$HOME/.phpup"
+    if set -q PHPUP_ROOT; and test -n "$PHPUP_ROOT"
+        set root "$PHPUP_ROOT"
+    end
+    if test -d "$root/versions"
+        for entry in "$root/versions"/*
+            if test -d "$entry"; and not test -L "$entry"
+                basename "$entry"
+            end
+        end
+    end
+end
+
+complete -c phpup -n "__fish_phpup_using_subcommand use default switch" -f -a '(__phpup_installed_versions)'
+complete -c phpup -n "__fish_phpup_using_subcommand use default switch" -f -a 'system'
+complete -c phpup -n "__fish_phpup_using_subcommand info uninstall rm remove upgrade up rebuild doctor" -f -a '(__phpup_installed_versions)'
+complete -c phpup -n "__fish_phpup_using_subcommand exec; and not contains -- -- (commandline -opc)" -f -a '(__phpup_installed_versions)'
+complete -c phpup -n "__fish_phpup_using_subcommand exec; and not contains -- -- (commandline -opc)" -f -a 'auto system'
+complete -c phpup -n "__fish_phpup_using_subcommand fpm; and __fish_seen_subcommand_from start stop restart status config test" -f -a '(__phpup_installed_versions)'
+complete -c phpup -n "__fish_phpup_using_subcommand config; and __fish_seen_subcommand_from show export" -f -a '(__phpup_installed_versions)'
+complete -c phpup -n "__fish_phpup_using_subcommand ext; and __fish_seen_subcommand_from list" -f -a '(__phpup_installed_versions)'
+complete -c phpup -n "__fish_phpup_using_subcommand ini; and __fish_seen_subcommand_from list" -f -a '(__phpup_installed_versions)'
+complete -c phpup -n "__fish_phpup_using_subcommand ext ini path" -l php -r -f -a '(__phpup_installed_versions)'
+"#
+                );
+            }
         }
     }
 
