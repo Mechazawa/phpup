@@ -1753,3 +1753,33 @@ enabled = true
         "got: {builtin_err}"
     );
 }
+
+#[test]
+fn cli_exec_preserves_not_found_and_signal_exit_codes() {
+    let root = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.4.5", "8.4.5", &["Core"]);
+
+    let missing_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args([
+            "exec",
+            "8.4.5",
+            "--",
+            "definitely-nonexistent-phpup-cmd-xyz",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_out.status.code(), Some(127));
+    assert!(
+        String::from_utf8_lossy(&missing_out.stderr).contains("command not found"),
+        "got: {}",
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+
+    let sig_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["exec", "8.4.5", "--", "sh", "-c", "kill -TERM $$"])
+        .output()
+        .unwrap();
+    assert_eq!(sig_out.status.code(), Some(143));
+}

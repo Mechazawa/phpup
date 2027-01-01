@@ -1560,10 +1560,30 @@ fn run_with_version(
         .env_remove("PHPUP_AUTO_PREV")
         .env_remove("PHPUP_AUTO_MISSING_DIR");
     cmd.env("PHPUP_ACTIVE", version_name);
-    let status = cmd
-        .status()
-        .with_context(|| format!("Failed to execute '{prog}'"))?;
-    Ok(status.code().unwrap_or(1))
+    match cmd.status() {
+        Ok(status) => {
+            if let Some(code) = status.code() {
+                return Ok(code);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(sig) = status.signal() {
+                    return Ok(128 + sig);
+                }
+            }
+            Ok(1)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            eprintln!("phpup: '{prog}': command not found");
+            Ok(127)
+        }
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            eprintln!("phpup: '{prog}': permission denied");
+            Ok(126)
+        }
+        Err(err) => Err(err).with_context(|| format!("Failed to execute '{prog}'")),
+    }
 }
 
 fn not_installed_err(paths: &PhpUpPaths, spec: &str) -> anyhow::Error {
