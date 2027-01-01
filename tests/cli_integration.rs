@@ -1367,7 +1367,6 @@ sapis = ["cli"]
 variants = []
 disabled_variants = []
 configure_args = []
-extensions = []
 failed_extensions = ["imagick"]
 production_ini = false
 static_build = false
@@ -1376,6 +1375,21 @@ static_build = false
 type = "release"
 version = "8.6.1"
 url = "https://www.php.net/distributions/php-8.6.1.tar.xz"
+
+[[extensions]]
+name = "redis"
+spec = "redis@6.4.0"
+version = "6.4.0"
+source = "pecl"
+enabled = true
+
+[[extensions]]
+name = "xdebug"
+spec = "github:xdebug/xdebug@0123456789abcdef0123456789abcdef01234567"
+version = "0123456789ab"
+source = "github"
+zend = true
+enabled = true
 "#,
     )
     .unwrap();
@@ -1400,6 +1414,22 @@ url = "https://www.php.net/distributions/php-8.6.1.tar.xz"
         .unwrap();
     assert!(ext_out.status.success());
     let ext_txt = String::from_utf8_lossy(&ext_out.stdout);
+    let redis_col = ext_txt
+        .lines()
+        .find(|l| l.contains("redis"))
+        .and_then(|l| l.find("[enabled]"));
+    let xdebug_col = ext_txt
+        .lines()
+        .find(|l| l.contains("xdebug"))
+        .and_then(|l| l.find("[enabled]"));
+    assert!(
+        redis_col.is_some() && redis_col == xdebug_col,
+        "misaligned columns:\n{ext_txt}"
+    );
+    assert!(
+        ext_txt.contains("pinned to their commit SHA"),
+        "expected pinning note, got: {ext_txt}"
+    );
     assert!(
         ext_txt.contains("Failed during install:")
             && ext_txt.contains("phpup ext install github:Imagick/imagick --php 8.6.1"),

@@ -162,6 +162,20 @@ pub fn list_extensions(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
     if let Some(m) = manifest {
         if !m.extensions.is_empty() {
             println!("\n{}", style("Managed external extensions").bold());
+            let name_w = m
+                .extensions
+                .iter()
+                .map(|e| e.name.len())
+                .max()
+                .unwrap_or(12)
+                .max(12);
+            let ver_w = m
+                .extensions
+                .iter()
+                .map(|e| e.version.as_deref().unwrap_or("unknown").len())
+                .max()
+                .unwrap_or(12)
+                .max(12);
             for ext in &m.extensions {
                 let state = if ext.enabled {
                     style("enabled").green()
@@ -170,9 +184,17 @@ pub fn list_extensions(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
                 };
                 let ver = ext.version.as_deref().unwrap_or("unknown");
                 let kind = if ext.zend { " (zend)" } else { "" };
+                let ext_name = &ext.name;
                 println!(
-                    "  {:<18} {:<10} [{}] {}{}",
-                    ext.name, ver, state, ext.source, kind
+                    "  {ext_name:<name_w$}  {ver:<ver_w$}  [{state}] {}{kind}",
+                    ext.source
+                );
+            }
+            if m.extensions.iter().any(|e| e.source == "github") {
+                println!(
+                    "  {}",
+                    style("(GitHub extensions stay pinned to their commit SHA on upgrade/rebuild; re-run `phpup ext install github:<owner>/<repo>` to update)")
+                        .dim()
                 );
             }
         }
@@ -270,6 +292,7 @@ pub fn install_extension(
             .logs_dir()
             .join(format!("{}-ext-{}.log", version_name, spec.display_name()));
     fs::create_dir_all(paths.logs_dir())?;
+    let _ = fs::File::create(&log_path);
 
     let client = releases::http_client()?;
 
@@ -427,13 +450,7 @@ pub fn install_extension(
     }
 
     let _ = fs::remove_dir_all(&work_dir);
-    compile_res.with_context(|| {
-        format!(
-            "Failed to build extension '{}'; full log: {}",
-            fetched.ext_name,
-            log_path.display()
-        )
-    })?;
+    compile_res.with_context(|| format!("Failed to build extension '{}'", fetched.ext_name))?;
 
     // Verify shared object exists in extension_dir when php-config reports it.
     if let Some(ext_dir) = get_extension_dir(&php_config) {
