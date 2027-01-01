@@ -712,19 +712,21 @@ pub fn install_for_project(
             }
         }
         if !failed_exts.is_empty() {
-            let failed_names: Vec<&str> = failed_exts.iter().map(|(s, _)| s.as_str()).collect();
+            let failed_specs: Vec<String> = failed_exts.iter().map(|(s, _)| s.clone()).collect();
+            let (primary, pecl_fallback) =
+                ext::failed_extension_retry_commands(&failed_specs, name);
             if !succeeded_exts.is_empty() {
                 eprintln!("  Installed extensions: {}", succeeded_exts.join(", "));
             }
-            eprintln!("  Failed extensions:    {}", failed_names.join(", "));
-            eprintln!(
-                "  Retry: `phpup ext install {} --php {name}`",
-                failed_names.join(" ")
-            );
+            eprintln!("  Failed extensions:    {}", failed_specs.join(", "));
+            eprintln!("  Try: {primary}");
+            if let Some(fallback) = pecl_fallback {
+                eprintln!("  # or retry PECL release: {fallback}");
+            }
             return Err(anyhow!(
                 "Failed to install {} extension(s) on PHP {name}: {}",
-                failed_names.len(),
-                failed_names.join(", ")
+                failed_specs.len(),
+                failed_specs.join(", ")
             ));
         }
         println!(
@@ -1066,16 +1068,13 @@ pub fn install_php(
         }
         eprintln!("  Failed extensions:    {}", failed_specs.join(", "));
         eprintln!("  Log: {}", log_path.display());
+        let (primary, pecl_fallback) =
+            ext::failed_extension_retry_commands(&failed_specs, &final_manifest.name);
         eprintln!("  To finish installing failed extensions:");
-        eprintln!(
-            "    phpup ext install {} --php {}",
-            failed_specs.join(" "),
-            final_manifest.name
-        );
-        for spec in &failed_specs {
-            if let Some(hint) = ext::pecl_failure_hint(spec, &final_manifest.name, None) {
-                eprintln!("    {hint}  # upstream git");
-            }
+        eprintln!("    {primary}");
+        if let Some(fallback) = pecl_fallback {
+            eprintln!("    # or retry PECL release:");
+            eprintln!("    {fallback}");
         }
         return Err(anyhow!(
             "Installed PHP {}, but {} extension(s) failed: {}",

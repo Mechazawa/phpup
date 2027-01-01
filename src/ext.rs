@@ -177,11 +177,11 @@ pub fn list_extensions(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
             }
         }
         if !m.failed_extensions.is_empty() {
+            let (primary, _) = failed_extension_retry_commands(&m.failed_extensions, version_name);
             println!(
-                "\n{} {} (retry: `phpup ext install {} --php {version_name}`)",
+                "\n{} {} (try: `{primary}`)",
                 style("Failed during install:").yellow().bold(),
                 m.failed_extensions.join(", "),
-                m.failed_extensions.join(" ")
             );
         }
     }
@@ -1502,6 +1502,36 @@ pub fn suggest_github_repo_for_pecl(ext_name: &str, src_dir: Option<&Path>) -> O
     None
 }
 
+pub fn failed_extension_retry_commands(
+    failed_specs: &[String],
+    version_name: &str,
+) -> (String, Option<String>) {
+    let mut upgraded_any = false;
+    let upgraded_tokens: Vec<String> = failed_specs
+        .iter()
+        .map(|spec| {
+            if let Ok(ExtSpec::Pecl { name, .. }) = ExtSpec::parse(spec) {
+                if let Some(repo) = suggest_github_repo_for_pecl(&name, None) {
+                    upgraded_any = true;
+                    return format!("github:{repo}");
+                }
+            }
+            spec.clone()
+        })
+        .collect();
+    let primary = format!(
+        "phpup ext install {} --php {version_name}",
+        upgraded_tokens.join(" ")
+    );
+    let fallback = upgraded_any.then(|| {
+        format!(
+            "phpup ext install {} --php {version_name}",
+            failed_specs.join(" ")
+        )
+    });
+    (primary, fallback)
+}
+
 pub fn pecl_failure_hint(
     raw_spec: &str,
     version_name: &str,
@@ -1743,6 +1773,24 @@ mod tests {
         assert_eq!(
             format_github_ext_version("master", sha),
             "master@0123456789ab"
+        );
+    }
+
+    #[test]
+    fn prefers_github_retry_commands_for_known_pecl_extensions() {
+        let failed = vec!["imagick".to_owned(), "xdebug".to_owned()];
+        assert_eq!(
+            failed_extension_retry_commands(&failed, "8.6.1"),
+            (
+                "phpup ext install github:Imagick/imagick github:xdebug/xdebug --php 8.6.1"
+                    .to_owned(),
+                Some("phpup ext install imagick xdebug --php 8.6.1".to_owned())
+            )
+        );
+        let unknown = vec!["./local-ext".to_owned()];
+        assert_eq!(
+            failed_extension_retry_commands(&unknown, "8.6.1"),
+            ("phpup ext install ./local-ext --php 8.6.1".to_owned(), None)
         );
     }
 }

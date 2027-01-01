@@ -1388,7 +1388,10 @@ url = "https://www.php.net/distributions/php-8.6.1.tar.xz"
     assert!(info_out.status.success());
     let info_txt = String::from_utf8_lossy(&info_out.stdout);
     assert!(info_txt.contains("Failed:"), "got: {info_txt}");
-    assert!(info_txt.contains("imagick"), "got: {info_txt}");
+    assert!(
+        info_txt.contains("phpup ext install github:Imagick/imagick --php 8.6.1"),
+        "got: {info_txt}"
+    );
 
     let ext_out = Command::new(phpup_bin())
         .env("PHPUP_ROOT", root.path())
@@ -1398,7 +1401,8 @@ url = "https://www.php.net/distributions/php-8.6.1.tar.xz"
     assert!(ext_out.status.success());
     let ext_txt = String::from_utf8_lossy(&ext_out.stdout);
     assert!(
-        ext_txt.contains("Failed during install:") && ext_txt.contains("imagick"),
+        ext_txt.contains("Failed during install:")
+            && ext_txt.contains("phpup ext install github:Imagick/imagick --php 8.6.1"),
         "got: {ext_txt}"
     );
 

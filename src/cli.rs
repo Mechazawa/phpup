@@ -1080,10 +1080,11 @@ pub fn run() -> Result<()> {
                     println!("  Exts:     {}", list.join(", "));
                 }
                 if !m.failed_extensions.is_empty() {
+                    let (primary, _) =
+                        ext::failed_extension_retry_commands(&m.failed_extensions, &name);
                     println!(
-                        "  Failed:   {} (retry: `phpup ext install {} --php {name}`)",
-                        style(m.failed_extensions.join(", ")).yellow(),
-                        m.failed_extensions.join(" ")
+                        "  Failed:   {} (try: `{primary}`)",
+                        style(m.failed_extensions.join(", ")).yellow()
                     );
                 }
                 if !m.ini.is_empty() {
@@ -1255,15 +1256,12 @@ pub fn run() -> Result<()> {
                         if !succeeded.is_empty() {
                             eprintln!("  Installed extensions: {}", succeeded.join(", "));
                         }
+                        let (primary, pecl_fallback) =
+                            ext::failed_extension_retry_commands(&failed, &name);
                         eprintln!("  Failed extensions:    {}", failed.join(", "));
-                        eprintln!(
-                            "  Retry: `phpup ext install {} --php {name}`",
-                            failed.join(" ")
-                        );
-                        for spec in &failed {
-                            if let Some(hint) = ext::pecl_failure_hint(spec, &name, None) {
-                                eprintln!("  Hint:  {hint}");
-                            }
+                        eprintln!("  Try: {primary}");
+                        if let Some(fallback) = pecl_fallback {
+                            eprintln!("  # or retry PECL release: {fallback}");
                         }
                         return Err(anyhow!(
                             "Failed to install {} extension(s) on PHP {name}: {}",
