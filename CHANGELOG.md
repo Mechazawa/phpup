@@ -4,6 +4,25 @@ All notable changes to `phpup` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2027-01-01
+
+### Added
+- **`phpup ini unset`**: removes a directive from both user override `.ini` files and `manifest.toml`.
+- **GitHub extension commit SHA pinning**: resolves and pins `github:<owner>/<repo>` extensions to their 40-character commit SHA in `manifest.toml` (displayed as a 12-character SHA in `info` and `ext list`) so `phpup upgrade` and `phpup rebuild` stay reproducible, with a note on updating to HEAD.
+- **Partial-install resilience and extension failure tracking**: `phpup install` creates minor symlinks as soon as PHP core builds, continues attempting remaining extensions when one fails, records failed extensions in `manifest.toml` (`failed_extensions`, cleared automatically once installed or removed), surfaces incomplete state in `list`, `list --json`, `info`, and `ext list`, and suggests `github:<owner>/<repo>` retry commands first when PECL builds fail.
+- **Readable build failure diagnostics**: retries failed parallel `make` invocations with `-j1`, deduplicates repeated compiler errors (`(+N similar)`), strips ANSI escape codes from captured output, omits the redundant `last 30 lines` tail when errors were detected, and skips the `phpup doctor` library hint on unsupported-PHP-version configure errors.
+- **Dynamic Fish tab completions**: completes installed PHP versions (`use`, `default`, `info`, `uninstall`, `upgrade`, `rebuild`, `doctor`, `exec`, `fpm`, `config`, `ext`, `ini`, `--php`, `--from`), PHP release branches (`install`), SAPIs (`install --sapi`, `ini ... --sapi`), and build profiles (`install --profile`, `doctor --profile`, `profile show`, `profile save`) without falling back to file names.
+- **Live multi-shell CI coverage**: added a GitHub Actions `Shell integration (bash, zsh, fish)` job running the generated wrappers and Fish completions against real `bash`, `zsh`, and `fish`.
+
+### Fixed
+- **Zsh wrapper `read-only variable: status` blocker**: renamed `local status=$?` to `local cmd_status=$?` in `init zsh` and `init bash` wrappers so `use`, `auto`, `off`, `default`, `upgrade`, and `uninstall` apply `PATH` updates cleanly without leaking `phpup-env.*` temp files.
+- **Nested shell `PATH` preservation, `phpup off`, and manual-choice restoration**: preserves inherited `PHPUP_ACTIVE` across nested shells and `phpup exec`, sets `PHPUP_ACTIVE=system` (clearing `__phpup_prompt` and warning if no system `php` exists) on `phpup off`, and saves/restores manual `phpup use` / `phpup off` picks via `PHPUP_AUTO_PREV` when entering and leaving auto-switched projects.
+- **Auto-switch revert on malformed project configs**: reverts an active auto-switch when entering a directory whose `composer.json` / `.phpup.toml` fails to parse.
+- **Safe `phpup ini set` quoting**: keeps only simple literals and balanced uppercase PHP bitwise constant expressions (such as `E_ALL & ~E_DEPRECATED`) unquoted and quotes all other values so PHP's INI parser does not reject punctuation or truncate at `;`, and documents `${VAR}` expansion and CLI argument descriptions.
+- **Static extension toggle messaging**: `phpup ext disable` / `enable` now reports when an extension is statically compiled into PHP instead of `No ini file found`.
+- **Standard Unix exit codes in `phpup exec`**: returns `126` (not executable), `127` (command not found), and `128 + signal` when killed by a signal.
+- **Extension list formatting and log hygiene**: aligns `ext list` columns dynamically for SHA versions, truncates extension build logs on fresh installs, and removes duplicate log paths from failure summaries.
+
 ## [1.2.1] - 2027-01-01
 
 ### Added

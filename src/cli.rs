@@ -365,13 +365,13 @@ pub enum Commands {
     /// Update the phpup binary from GitHub Releases (verifies SHA-256 and provenance)
     #[command(
         name = "self-update",
-        after_help = "Examples:\n  phpup self-update\n  phpup self-update --check\n  phpup self-update --version v1.2.1\n  phpup self-update --verify-attestation"
+        after_help = "Examples:\n  phpup self-update\n  phpup self-update --check\n  phpup self-update --version v1.3.0\n  phpup self-update --verify-attestation"
     )]
     SelfUpdate {
         /// Check for a newer release without installing it
         #[arg(long)]
         check: bool,
-        /// Install a specific release tag (e.g. v1.2.1)
+        /// Install a specific release tag (e.g. v1.3.0)
         #[arg(long)]
         version: Option<String>,
         /// Reinstall even if already on the target version

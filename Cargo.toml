@@ -1,6 +1,6 @@
 [package]
 name = "phpup"
-version = "1.2.1"
+version = "1.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "A fast, declarative PHP version and extension manager for macOS and Linux"
