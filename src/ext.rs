@@ -176,6 +176,14 @@ pub fn list_extensions(paths: &PhpUpPaths, version_name: &str) -> Result<()> {
                 );
             }
         }
+        if !m.failed_extensions.is_empty() {
+            println!(
+                "\n{} {} (retry: `phpup ext install {} --php {version_name}`)",
+                style("Failed during install:").yellow().bold(),
+                m.failed_extensions.join(", "),
+                m.failed_extensions.join(" ")
+            );
+        }
     }
 
     // Surface missing extensions for the current project directory (offline check).

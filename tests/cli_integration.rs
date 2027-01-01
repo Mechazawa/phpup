@@ -1352,3 +1352,100 @@ fn cli_install_sapi_cgi_and_rejects_unknown_sapi() {
         String::from_utf8_lossy(&bad_out.stderr)
     );
 }
+
+#[test]
+fn cli_incomplete_extensions_manifest_and_multi_ext_install_continues() {
+    let root = TempDir::new().unwrap();
+    create_mock_php(root.path(), "8.6.1", "8.6.1", &["Core"]);
+    let manifest_path = root.path().join("versions/8.6.1/manifest.toml");
+    fs::write(
+        &manifest_path,
+        r#"name = "8.6.1"
+version = "8.6.1"
+installed_at = "2027-01-01T00:00:00Z"
+sapis = ["cli"]
+variants = []
+disabled_variants = []
+configure_args = []
+extensions = []
+failed_extensions = ["imagick"]
+production_ini = false
+static_build = false
+
+[source]
+type = "release"
+version = "8.6.1"
+url = "https://www.php.net/distributions/php-8.6.1.tar.xz"
+"#,
+    )
+    .unwrap();
+
+    let info_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["info", "8.6.1"])
+        .output()
+        .unwrap();
+    assert!(info_out.status.success());
+    let info_txt = String::from_utf8_lossy(&info_out.stdout);
+    assert!(info_txt.contains("Failed:"), "got: {info_txt}");
+    assert!(info_txt.contains("imagick"), "got: {info_txt}");
+
+    let ext_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["ext", "list", "--php", "8.6.1"])
+        .output()
+        .unwrap();
+    assert!(ext_out.status.success());
+    let ext_txt = String::from_utf8_lossy(&ext_out.stdout);
+    assert!(
+        ext_txt.contains("Failed during install:") && ext_txt.contains("imagick"),
+        "got: {ext_txt}"
+    );
+
+    let list_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_txt = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        list_txt.contains("[incomplete: 1 failed ext]"),
+        "got: {list_txt}"
+    );
+
+    let json_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args(["list", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let json_val: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let arr = json_val.as_array().unwrap();
+    let entry = arr.iter().find(|e| e["name"] == "8.6.1").unwrap();
+    assert_eq!(entry["failed_extensions"], serde_json::json!(["imagick"]));
+
+    // Multi-spec `phpup ext install` must try every spec even when the first fails.
+    let multi_out = Command::new(phpup_bin())
+        .env("PHPUP_ROOT", root.path())
+        .args([
+            "ext",
+            "install",
+            "./does-not-exist-a",
+            "./does-not-exist-b",
+            "--php",
+            "8.6.1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!multi_out.status.success());
+    let multi_err = String::from_utf8_lossy(&multi_out.stderr);
+    assert!(
+        multi_err.contains("does-not-exist-a") && multi_err.contains("does-not-exist-b"),
+        "expected both specs attempted, got: {multi_err}"
+    );
+    assert!(
+        multi_err.contains("Failed extensions:"),
+        "expected summary, got: {multi_err}"
+    );
+}

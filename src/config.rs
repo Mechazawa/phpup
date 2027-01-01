@@ -291,6 +291,8 @@ pub struct InstallManifest {
     pub lib_paths: Vec<String>,
     #[serde(default)]
     pub extensions: Vec<InstalledExtension>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_extensions: Vec<String>,
     #[serde(default)]
     pub ini: BTreeMap<String, String>,
     #[serde(default)]
@@ -314,11 +316,25 @@ impl InstallManifest {
     }
 
     pub fn to_profile(&self) -> BuildProfile {
+        let mut extensions: Vec<String> = self.extensions.iter().map(|e| e.spec.clone()).collect();
+        for failed in &self.failed_extensions {
+            let failed_name = crate::ext::ExtSpec::parse(failed)
+                .ok()
+                .map_or_else(|| failed.clone(), |s| s.display_name());
+            let already_present = self
+                .extensions
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(&failed_name))
+                || extensions.iter().any(|e| e.eq_ignore_ascii_case(failed));
+            if !already_present {
+                extensions.push(failed.clone());
+            }
+        }
         BuildProfile {
             sapis: self.sapis.clone(),
             variants: self.variants.clone(),
             disabled_variants: self.disabled_variants.clone(),
-            extensions: self.extensions.iter().map(|e| e.spec.clone()).collect(),
+            extensions,
             configure_args: self.configure_args.clone(),
             env: self.env.clone(),
             ini: self.ini.clone(),
@@ -328,7 +344,24 @@ impl InstallManifest {
         }
     }
 
+    pub fn clear_failed_extension(&mut self, ext_name: &str, raw_spec: Option<&str>) -> bool {
+        let before = self.failed_extensions.len();
+        self.failed_extensions.retain(|entry| {
+            let entry_name = crate::ext::ExtSpec::parse(entry)
+                .ok()
+                .map(|s| s.display_name());
+            let matches_name = entry.eq_ignore_ascii_case(ext_name)
+                || entry_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(ext_name));
+            let matches_spec = raw_spec.is_some_and(|spec| entry.eq_ignore_ascii_case(spec));
+            !(matches_name || matches_spec)
+        });
+        self.failed_extensions.len() != before
+    }
+
     pub fn upsert_extension(&mut self, ext: InstalledExtension) {
+        self.clear_failed_extension(&ext.name, Some(&ext.spec));
         if let Some(existing) = self
             .extensions
             .iter_mut()
@@ -345,7 +378,8 @@ impl InstallManifest {
         let before = self.extensions.len();
         self.extensions
             .retain(|e| !e.name.eq_ignore_ascii_case(name));
-        self.extensions.len() != before
+        let removed_failed = self.clear_failed_extension(name, None);
+        self.extensions.len() != before || removed_failed
     }
 }
 
@@ -429,6 +463,7 @@ mod tests {
             configure_args: vec!["--enable-dtrace".to_owned()],
             env: BTreeMap::new(),
             extensions: Vec::new(),
+            failed_extensions: vec!["imagick".to_owned()],
             ini: BTreeMap::from([("memory_limit".to_owned(), "512M".to_owned())]),
             production_ini: false,
             static_build: false,
@@ -450,12 +485,27 @@ mod tests {
         let loaded = InstallManifest::load(&path).unwrap();
         assert_eq!(loaded.name, "8.4.5");
         assert_eq!(loaded.extensions.len(), 1);
+        assert_eq!(loaded.failed_extensions, vec!["imagick"]);
         let profile = loaded.to_profile();
-        assert_eq!(profile.extensions, vec!["redis@6.4.0"]);
+        assert_eq!(profile.extensions, vec!["redis@6.4.0", "imagick"]);
         assert_eq!(
             profile.ini.get("memory_limit").map(String::as_str),
             Some("512M")
         );
+
+        let mut cleared = loaded;
+        cleared.upsert_extension(InstalledExtension {
+            name: "imagick".to_owned(),
+            spec: "github:Imagick/imagick".to_owned(),
+            version: Some("HEAD".to_owned()),
+            source: "github".to_owned(),
+            zend: false,
+            enabled: true,
+            ini_file: Some("20-imagick.ini".to_owned()),
+            configure_args: Vec::new(),
+            lib_paths: Vec::new(),
+        });
+        assert_eq!(cleared.failed_extensions, Vec::<String>::new());
     }
 
     #[test]
@@ -471,6 +521,7 @@ version = "8.4.5"
 url = "https://www.php.net/distributions/php-8.4.5.tar.xz"
 "#;
         let loaded: InstallManifest = toml::from_str(toml_text).unwrap();
+        assert_eq!(loaded.failed_extensions, Vec::<String>::new());
         assert_eq!(
             loaded
                 .installed_at

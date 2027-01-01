@@ -837,12 +837,17 @@ pub fn run() -> Result<()> {
                 let items: Vec<serde_json::Value> = installed
                     .iter()
                     .map(|v| {
+                        let failed_extensions =
+                            InstallManifest::load(&paths.version_manifest(&v.name))
+                                .ok()
+                                .map_or_else(Vec::new, |m| m.failed_extensions);
                         serde_json::json!({
                             "name": v.name,
                             "version": v.version.as_ref().map(ToString::to_string),
                             "prefix": v.prefix,
                             "active": active.as_deref() == Some(v.name.as_str()),
                             "default": default_v.as_deref() == Some(v.name.as_str()),
+                            "failed_extensions": failed_extensions,
                         })
                     })
                     .collect();
@@ -865,10 +870,22 @@ pub fn run() -> Result<()> {
                         Some(ver) if ver.to_string() != v.name => format!(" ({ver})"),
                         _ => String::new(),
                     };
+                    let manifest = InstallManifest::load(&paths.version_manifest(&v.name)).ok();
+                    let incomplete = manifest
+                        .as_ref()
+                        .filter(|m| !m.failed_extensions.is_empty())
+                        .map_or_else(String::new, |m| {
+                            let n = m.failed_extensions.len();
+                            let noun = if n == 1 { "ext" } else { "exts" };
+                            format!(
+                                " {}",
+                                style(format!("[incomplete: {n} failed {noun}]")).yellow()
+                            )
+                        });
                     let suffix = if is_default {
-                        format!(" {}", style("[default]").cyan().dim())
+                        format!(" {}{incomplete}", style("[default]").cyan().dim())
                     } else {
-                        String::new()
+                        incomplete
                     };
                     if is_active {
                         println!(
@@ -882,13 +899,18 @@ pub fn run() -> Result<()> {
                     }
                     if verbose {
                         println!("    prefix: {}", v.prefix.display());
-                        let mp = paths.version_manifest(&v.name);
-                        if let Ok(m) = InstallManifest::load(&mp) {
+                        if let Some(m) = manifest {
                             println!("    sapis:  {}", m.sapis.join(", "));
                             if !m.extensions.is_empty() {
                                 let ext_names: Vec<_> =
                                     m.extensions.iter().map(|e| e.name.as_str()).collect();
                                 println!("    exts:   {}", ext_names.join(", "));
+                            }
+                            if !m.failed_extensions.is_empty() {
+                                println!(
+                                    "    failed: {}",
+                                    style(m.failed_extensions.join(", ")).yellow()
+                                );
                             }
                         }
                     }
@@ -1057,6 +1079,13 @@ pub fn run() -> Result<()> {
                         .collect();
                     println!("  Exts:     {}", list.join(", "));
                 }
+                if !m.failed_extensions.is_empty() {
+                    println!(
+                        "  Failed:   {} (retry: `phpup ext install {} --php {name}`)",
+                        style(m.failed_extensions.join(", ")).yellow(),
+                        m.failed_extensions.join(" ")
+                    );
+                }
                 if !m.ini.is_empty() {
                     println!("  User INI:");
                     for (k, v) in &m.ini {
@@ -1181,20 +1210,67 @@ pub fn run() -> Result<()> {
                 configure_args,
             } => {
                 let name = paths.require_active_or_selected(php.as_deref())?;
-                for spec in specs {
+                if specs.len() == 1 {
                     ext::install_extension(
                         &paths,
                         &cfg,
                         &name,
-                        &spec,
+                        &specs[0],
                         &ExtInstallOptions {
                             jobs,
                             verbose,
-                            configure_args: configure_args.clone(),
+                            configure_args,
                             sapi: None,
-                            lib_paths: lib_dirs.clone(),
+                            lib_paths: lib_dirs,
                         },
                     )?;
+                } else {
+                    let mut succeeded = Vec::new();
+                    let mut failed = Vec::new();
+                    for spec in &specs {
+                        match ext::install_extension(
+                            &paths,
+                            &cfg,
+                            &name,
+                            spec,
+                            &ExtInstallOptions {
+                                jobs,
+                                verbose,
+                                configure_args: configure_args.clone(),
+                                sapi: None,
+                                lib_paths: lib_dirs.clone(),
+                            },
+                        ) {
+                            Ok(inst) => succeeded.push(inst.name),
+                            Err(err) => {
+                                eprintln!(
+                                    "{} Failed to install extension '{spec}': {err:#}",
+                                    style("✗").red().bold()
+                                );
+                                failed.push(spec.clone());
+                            }
+                        }
+                    }
+                    if !failed.is_empty() {
+                        if !succeeded.is_empty() {
+                            eprintln!("  Installed extensions: {}", succeeded.join(", "));
+                        }
+                        eprintln!("  Failed extensions:    {}", failed.join(", "));
+                        eprintln!(
+                            "  Retry: `phpup ext install {} --php {name}`",
+                            failed.join(" ")
+                        );
+                        for spec in &failed {
+                            if let Some(hint) = ext::pecl_failure_hint(spec, &name, None) {
+                                eprintln!("  Hint:  {hint}");
+                            }
+                        }
+                        return Err(anyhow!(
+                            "Failed to install {} extension(s) on PHP {name}: {}",
+                            failed.len(),
+                            failed.join(", ")
+                        ));
+                    }
                 }
             }
             ExtCommands::Uninstall { names, php } => {

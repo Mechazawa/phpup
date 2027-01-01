@@ -182,7 +182,7 @@ pub fn resolve_base_profile(
 }
 
 fn planned_exts_from_manifest(manifest: &InstallManifest) -> Vec<PlannedExtension> {
-    manifest
+    let mut planned: Vec<PlannedExtension> = manifest
         .extensions
         .iter()
         .map(|e| PlannedExtension {
@@ -191,7 +191,26 @@ fn planned_exts_from_manifest(manifest: &InstallManifest) -> Vec<PlannedExtensio
             enabled: e.enabled,
             lib_paths: e.lib_paths.clone(),
         })
-        .collect()
+        .collect();
+    for failed in &manifest.failed_extensions {
+        let failed_name = ext::ExtSpec::parse(failed)
+            .ok()
+            .map_or_else(|| failed.clone(), |s| s.display_name());
+        let already = manifest
+            .extensions
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(&failed_name))
+            || planned.iter().any(|e| e.spec.eq_ignore_ascii_case(failed));
+        if !already {
+            planned.push(PlannedExtension {
+                spec: failed.clone(),
+                configure_args: Vec::new(),
+                enabled: true,
+                lib_paths: Vec::new(),
+            });
+        }
+    }
+    planned
 }
 
 pub fn prepare_build_plan(
@@ -662,12 +681,14 @@ pub fn install_for_project(
             );
             return Ok(());
         }
+        let mut succeeded_exts = Vec::new();
+        let mut failed_exts: Vec<(String, String)> = Vec::new();
         for ext_name in &missing {
             eprintln!(
                 "{} Installing missing required extension '{ext_name}' on PHP {name}...",
                 style("==>").cyan().bold(),
             );
-            ext::install_extension(
+            match ext::install_extension(
                 paths,
                 cfg,
                 name,
@@ -679,7 +700,32 @@ pub fn install_for_project(
                     sapi: None,
                     lib_paths: opts.lib_dirs.clone(),
                 },
-            )?;
+            ) {
+                Ok(_) => succeeded_exts.push(ext_name.clone()),
+                Err(err) => {
+                    eprintln!(
+                        "{} Failed to install extension '{ext_name}': {err:#}",
+                        style("✗").red().bold()
+                    );
+                    failed_exts.push((ext_name.clone(), err.to_string()));
+                }
+            }
+        }
+        if !failed_exts.is_empty() {
+            let failed_names: Vec<&str> = failed_exts.iter().map(|(s, _)| s.as_str()).collect();
+            if !succeeded_exts.is_empty() {
+                eprintln!("  Installed extensions: {}", succeeded_exts.join(", "));
+            }
+            eprintln!("  Failed extensions:    {}", failed_names.join(", "));
+            eprintln!(
+                "  Retry: `phpup ext install {} --php {name}`",
+                failed_names.join(" ")
+            );
+            return Err(anyhow!(
+                "Failed to install {} extension(s) on PHP {name}: {}",
+                failed_names.len(),
+                failed_names.join(", ")
+            ));
         }
         println!(
             "{} PHP {} is ready for project ({detected_label}).",
@@ -944,9 +990,11 @@ pub fn install_php(
         let _ = fs::remove_dir_all(&backup_dir);
     }
 
-    // Write initial manifest before installing external extensions so `ext::install_extension` can update it.
+    // Write initial manifest and sync minor-series symlinks right after core PHP succeeds so
+    // the version is immediately usable and discoverable even if an optional extension fails.
     let manifest = manifest_from_plan(&plan, Vec::new());
     manifest.save(&paths.version_manifest(&plan.install_name))?;
+    let _ = paths.sync_minor_symlinks();
 
     // Cleanup build staging directory and tarball automatically on success.
     if !opts.keep_source && cfg.auto_clean {
@@ -958,9 +1006,11 @@ pub fn install_php(
         let _ = fs::remove_file(&tarball_path);
     }
 
-    // Install requested external extensions against the freshly installed phpize/php-config.
+    // Install every requested external extension even if one fails, then report a summary.
+    let mut succeeded_exts = Vec::new();
+    let mut failed_exts: Vec<(String, String)> = Vec::new();
     for ext_plan in &plan.extensions {
-        let installed = ext::install_extension(
+        match ext::install_extension(
             paths,
             cfg,
             &plan.install_name,
@@ -972,14 +1022,73 @@ pub fn install_php(
                 sapi: None,
                 lib_paths: ext_plan.lib_paths.clone(),
             },
-        )?;
-        if !ext_plan.enabled {
-            let _ = ext::set_extension_enabled(paths, &plan.install_name, &installed.name, false);
+        ) {
+            Ok(installed) => {
+                if !ext_plan.enabled {
+                    let _ = ext::set_extension_enabled(
+                        paths,
+                        &plan.install_name,
+                        &installed.name,
+                        false,
+                    );
+                }
+                succeeded_exts.push(installed.name);
+            }
+            Err(err) => {
+                eprintln!(
+                    "{} Failed to install extension '{}': {err:#}",
+                    style("✗").red().bold(),
+                    ext_plan.spec
+                );
+                failed_exts.push((ext_plan.spec.clone(), err.to_string()));
+            }
         }
     }
 
-    let final_manifest = InstallManifest::load(&paths.version_manifest(&plan.install_name))?;
+    let mut final_manifest = InstallManifest::load(&paths.version_manifest(&plan.install_name))?;
     let _ = paths.sync_minor_symlinks();
+
+    if !failed_exts.is_empty() {
+        let failed_specs: Vec<String> = failed_exts.iter().map(|(s, _)| s.clone()).collect();
+        final_manifest.failed_extensions.clone_from(&failed_specs);
+        final_manifest.save(&paths.version_manifest(&plan.install_name))?;
+        eprintln!(
+            "{} Installed PHP {} as {} ({}), but {} of {} extension(s) failed:",
+            style("⚠").yellow().bold(),
+            final_manifest.version,
+            style(&final_manifest.name).bold(),
+            ui::format_duration(total_start.elapsed()),
+            failed_specs.len(),
+            plan.extensions.len()
+        );
+        if !succeeded_exts.is_empty() {
+            eprintln!("  Installed extensions: {}", succeeded_exts.join(", "));
+        }
+        eprintln!("  Failed extensions:    {}", failed_specs.join(", "));
+        eprintln!("  Log: {}", log_path.display());
+        eprintln!("  To finish installing failed extensions:");
+        eprintln!(
+            "    phpup ext install {} --php {}",
+            failed_specs.join(" "),
+            final_manifest.name
+        );
+        for spec in &failed_specs {
+            if let Some(hint) = ext::pecl_failure_hint(spec, &final_manifest.name, None) {
+                eprintln!("    {hint}  # upstream git");
+            }
+        }
+        return Err(anyhow!(
+            "Installed PHP {}, but {} extension(s) failed: {}",
+            final_manifest.name,
+            failed_specs.len(),
+            failed_specs.join(", ")
+        ));
+    }
+
+    if !final_manifest.failed_extensions.is_empty() {
+        final_manifest.failed_extensions.clear();
+        final_manifest.save(&paths.version_manifest(&plan.install_name))?;
+    }
     eprintln!(
         "{} Installed PHP {} as {} ({})",
         style("✓").green().bold(),
@@ -1015,6 +1124,7 @@ fn manifest_from_plan(
         env: plan.user_env.clone(),
         lib_paths: plan.lib_paths.clone(),
         extensions,
+        failed_extensions: Vec::new(),
         ini: plan.ini.clone(),
         production_ini: plan.production_ini,
         static_build: plan.static_build,
